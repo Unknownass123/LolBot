@@ -6,7 +6,7 @@
   },
   "id": "me.minihack",
   "name": "Mini Hack",
-  "version": "v1.4.0",
+  "version": "v1.5.0",
   "developer": "me",
   "description": "Noclip, speedhack and replays with safe mode.",
   "settings": {
@@ -27,14 +27,14 @@
       "name": "FPS limit (0 = game default)",
       "default": 0,
       "min": 0,
-      "max": 360
+      "max": 900000
     },
     "tps": {
       "type": "int",
       "name": "TPS (normal is 240)",
       "default": 240,
       "min": 60,
-      "max": 480
+      "max": 900000
     },
     "stepper": {
       "type": "bool",

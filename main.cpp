@@ -5,6 +5,8 @@
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/Notification.hpp>
+#include <Geode/ui/TextInput.hpp>
+#include <sstream>
 #include <fstream>
 #include <set>
 #include <map>
@@ -48,31 +50,45 @@ static bool cheating() {
     return flag("noclip") || flag("stepper") || speed() != 1.f || tps() != 240 || g_mode != Mode::Off;
 }
 
+static int slot() { return static_cast<int>(Mod::get()->getSavedValue<int64_t>("slot", 1)); }
+
+// Slot 1 keeps the old file name, so earlier replays still load
 static std::string macroPath(GJGameLevel* level) {
+    std::string suffix = slot() == 1 ? "" : fmt::format("-slot{}", slot());
     return (Mod::get()->getSaveDir() /
-        fmt::format("{}-{}.mhr", level->m_levelID.value(), std::string(level->m_levelName))).string();
+        fmt::format("{}-{}{}.mhr", level->m_levelID.value(), std::string(level->m_levelName), suffix)).string();
 }
 
-static void saveMacro(GJGameLevel* level) {
-    if (macro.empty()) return;
-    std::ofstream out(macroPath(level));
+static void writeInputs(std::ostream& out) {
     out.precision(17);
     for (auto& i : macro) {
         out << i.tick << ' ' << i.button << ' ' << i.down << ' ' << i.p1 << ' '
             << i.x << ' ' << i.y << ' ' << i.vy << '\n';
     }
-    Notification::create("Replay saved", NotificationIcon::Success)->show();
 }
 
-static void loadMacro(GJGameLevel* level) {
+static void readInputs(std::istream& in) {
     macro.clear();
-    macroKey = macroPath(level);
-    std::ifstream in(macroKey);
     Input i;
     while (in >> i.tick >> i.button >> i.down >> i.p1 >> i.x >> i.y >> i.vy) macro.push_back(i);
 }
 
+static void saveMacro(GJGameLevel* level) {
+    if (macro.empty()) return;
+    std::ofstream out(macroPath(level));
+    writeInputs(out);
+    Notification::create(fmt::format("Replay saved to slot {}", slot()), NotificationIcon::Success)->show();
+}
+
+static void loadMacro(GJGameLevel* level) {
+    macroKey = macroPath(level);
+    std::ifstream in(macroKey);
+    readInputs(in);
+}
+
 // ---------- menu ----------
+static ccColor3B const CYAN = { 0, 230, 255 };
+
 class HackPopup : public Popup {
 protected:
     PauseLayer* m_pause = nullptr;
@@ -82,12 +98,18 @@ protected:
         auto l = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
         l->setScale(scale);
         l->setPosition({ x, y });
-        m_mainLayer->addChild(l);
+        m_mainLayer->addChild(l, 1);
         return l;
     }
 
+    void line(float x, float y, float width, float height) {
+        auto bar = CCLayerColor::create({ 0, 230, 255, 140 }, width, height);
+        bar->setPosition({ x, y });
+        m_mainLayer->addChild(bar, 1);
+    }
+
     void button(char const* text, float x, float y, float scale, std::function<void()> action) {
-        auto sprite = ButtonSprite::create(text);
+        auto sprite = ButtonSprite::create(text, "bigFont.fnt", "GJ_button_05.png", .8f);
         sprite->setScale(scale);
         auto item = CCMenuItemExt::createSpriteExtra(sprite, [action](CCMenuItemSpriteExtra*) { action(); });
         item->setPosition({ x, y });
@@ -106,11 +128,20 @@ protected:
         text->setAnchorPoint({ 0.f, .5f });
     }
 
-    void adjuster(char const* name, float y, std::function<std::string()> value, std::function<void(int)> change) {
-        label(name, 30.f, y, .45f)->setAnchorPoint({ 0.f, .5f });
-        auto shown = label(value(), 262.f, y, .45f);
-        button("-", 205.f, y, .55f, [shown, value, change] { change(-1); shown->setString(value().c_str()); });
-        button("+", 320.f, y, .55f, [shown, value, change] { change(1); shown->setString(value().c_str()); });
+    // Type any number; it is capped at 900000
+    void numberBox(char const* name, char const* key, int low, float y) {
+        label(name, 18.f, y, .45f)->setAnchorPoint({ 0.f, .5f });
+        auto input = TextInput::create(130.f, "0");
+        input->setCommonFilter(CommonFilter::Uint);
+        input->setString(fmt::format("{}", Mod::get()->getSettingValue<int64_t>(key)));
+        input->setScale(.75f);
+        input->setPosition({ 145.f, y });
+        std::string setting = key;
+        input->setCallback([setting, low](std::string const& text) {
+            int value = geode::utils::numFromString<int>(text).unwrapOr(-1);
+            if (value >= low) Mod::get()->setSettingValue<int64_t>(setting, std::min(value, 900000));
+        });
+        m_mainLayer->addChild(input, 1);
     }
 
     std::string status() {
@@ -119,13 +150,51 @@ protected:
         return "Replay: off";
     }
 
+    std::string slotText() {
+        bool used = std::ifstream(macroPath(PlayLayer::get()->m_level)).good();
+        return fmt::format("{} {}", slot(), used ? "saved" : "empty");
+    }
+
+    void changeSlot(int d) {
+        // Save the current recording to its own slot before switching
+        if (g_mode == Mode::Record) saveMacro(PlayLayer::get()->m_level);
+        g_mode = Mode::Off;
+        Mod::get()->setSavedValue<int64_t>("slot", std::clamp(slot() + d, 1, 5));
+        if (m_status) m_status->setString(status().c_str());
+    }
+
+    void exportMacro() {
+        if (g_mode != Mode::Record) loadMacro(PlayLayer::get()->m_level);
+        if (macro.empty()) {
+            Notification::create("This slot is empty", NotificationIcon::Error)->show();
+            return;
+        }
+        std::ostringstream out;
+        writeInputs(out);
+        geode::utils::clipboard::write(out.str());
+        Notification::create("Macro copied to clipboard", NotificationIcon::Success)->show();
+    }
+
+    void importMacro() {
+        std::istringstream in(geode::utils::clipboard::read());
+        g_mode = Mode::Off;
+        m_status->setString(status().c_str());
+        readInputs(in);
+        if (macro.empty()) {
+            Notification::create("No macro in clipboard", NotificationIcon::Error)->show();
+            return;
+        }
+        macroKey = macroPath(PlayLayer::get()->m_level);
+        saveMacro(PlayLayer::get()->m_level);
+    }
+
     void startReplay(Mode mode) {
         auto level = PlayLayer::get()->m_level;
         if (mode == Mode::Play) {
             if (g_mode == Mode::Record) saveMacro(level);
             if (macro.empty() || macroKey != macroPath(level)) loadMacro(level);
             if (macro.empty()) {
-                Notification::create("No replay for this level yet", NotificationIcon::Error)->show();
+                Notification::create("This slot is empty for this level", NotificationIcon::Error)->show();
                 return;
             }
         } else {
@@ -142,35 +211,60 @@ protected:
     }
 
     bool init(PauseLayer* pause) {
-        if (!Popup::init(360.f, 270.f)) return false;
+        if (!Popup::init(440.f, 290.f)) return false;
         m_pause = pause;
-        this->setTitle("Mini Hack");
+        auto panel = CCLayerColor::create({ 8, 12, 28, 235 }, 428.f, 278.f);
+        panel->setPosition({ 6.f, 6.f });
+        m_mainLayer->addChild(panel);
 
-        toggle("Noclip", "noclip", 40.f, 222.f);
-        toggle("Frame stepper", "stepper", 190.f, 222.f);
-        toggle("Extrapolation", "extrapolate", 40.f, 195.f);
+        label("MINI HACK", 220.f, 268.f, .6f)->setColor(CYAN);
+        line(20.f, 252.f, 400.f, 1.f);
+        line(228.f, 20.f, 1.f, 222.f);
 
-        adjuster("Speed", 164.f,
-            [] { return fmt::format("{:.1f}x", speed()); },
-            [](int d) {
-                int tenths = std::clamp(static_cast<int>(std::round(speed() * 10)) + d, 1, 30);
-                Mod::get()->setSettingValue<double>("speed", tenths / 10.0);
-            });
-        adjuster("FPS", 134.f,
-            [] { return fps() == 0 ? std::string("Default") : fmt::format("{}", fps()); },
-            [](int d) { Mod::get()->setSettingValue<int64_t>("fps", std::clamp(fps() + d * 30, 0, 360)); });
-        adjuster("TPS", 104.f,
-            [] { return fmt::format("{}", tps()); },
-            [](int d) { Mod::get()->setSettingValue<int64_t>("tps", std::clamp(tps() + d * 30, 60, 480)); });
+        toggle("Noclip", "noclip", 30.f, 232.f);
+        toggle("Frame stepper", "stepper", 30.f, 205.f);
+        toggle("Extrapolation", "extrapolate", 30.f, 178.f);
 
-        m_status = label(status(), 180.f, 70.f, .4f);
-        button("Record", 75.f, 35.f, .7f, [this] { startReplay(Mode::Record); });
-        button("Play", 180.f, 35.f, .7f, [this] { startReplay(Mode::Play); });
-        button("Stop", 280.f, 35.f, .7f, [this] {
+        label("Speed", 18.f, 135.f, .45f)->setAnchorPoint({ 0.f, .5f });
+        auto shown = label(fmt::format("{:.1f}x", speed()), 150.f, 135.f, .45f);
+        auto change = [shown](int d) {
+            int tenths = std::clamp(static_cast<int>(std::round(speed() * 10)) + d, 1, 30);
+            Mod::get()->setSettingValue<double>("speed", tenths / 10.0);
+            shown->setString(fmt::format("{:.1f}x", tenths / 10.0).c_str());
+        };
+        button("-", 105.f, 135.f, .55f, [change] { change(-1); });
+        button("+", 200.f, 135.f, .55f, [change] { change(1); });
+        numberBox("FPS", "fps", 0, 90.f);
+        numberBox("TPS", "tps", 60, 45.f);
+
+        label("REPLAY", 332.f, 232.f, .5f)->setColor(CYAN);
+        auto slotLabel = label("Slot " + slotText(), 332.f, 200.f, .35f);
+        auto pick = [this, slotLabel](int d) {
+            changeSlot(d);
+            slotLabel->setString(("Slot " + slotText()).c_str());
+        };
+        button("<", 255.f, 200.f, .55f, [pick] { pick(-1); });
+        button(">", 410.f, 200.f, .55f, [pick] { pick(1); });
+
+        button("Record", 265.f, 155.f, .5f, [this] { startReplay(Mode::Record); });
+        button("Play", 340.f, 155.f, .5f, [this] { startReplay(Mode::Play); });
+        button("Stop", 400.f, 155.f, .5f, [this] {
             if (g_mode == Mode::Record) saveMacro(PlayLayer::get()->m_level);
             g_mode = Mode::Off;
             m_status->setString(status().c_str());
         });
+        button("Save", 265.f, 110.f, .5f, [this] {
+            if (macro.empty()) {
+                Notification::create("Nothing to save", NotificationIcon::Error)->show();
+                return;
+            }
+            saveMacro(PlayLayer::get()->m_level);
+        });
+        button("Export", 335.f, 110.f, .5f, [this] { exportMacro(); });
+        button("Import", 400.f, 110.f, .5f, [this] { importMacro(); });
+
+        m_status = label(status(), 332.f, 60.f, .4f);
+        m_status->setColor(CYAN);
         return true;
     }
 
@@ -260,6 +354,8 @@ class $modify(HackBase, GJBaseGameLayer) {
             GJBaseGameLayer::update(1.f / tps());
             return;
         }
+        // At huge TPS, slow the game down instead of freezing it
+        if (tps() > 240) dt = std::min(dt, 2000.f / tps());
         auto before1 = m_player1->CCNode::getPosition();
         auto before2 = m_player2->CCNode::getPosition();
         auto beforeLayer = m_objectLayer->CCNode::getPosition();
@@ -382,6 +478,8 @@ class $modify(HackPlayLayer, PlayLayer) {
 
     void onQuit() {
         g_mode = Mode::Off;
+        macro.clear();
+        macroKey.clear();
         PlayLayer::onQuit();
     }
 };
