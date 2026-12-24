@@ -22,9 +22,9 @@ static std::vector<Input> macro, pending;
 static size_t nextInput = 0;
 static bool inTick = false;
 
-static std::filesystem::path macroPath(GJGameLevel* level) {
-    return Mod::get()->getSaveDir() /
-        fmt::format("{}-{}.txt", level->m_levelID.value(), std::string(level->m_levelName));
+static std::string macroPath(GJGameLevel* level) {
+    return (Mod::get()->getSaveDir() /
+        fmt::format("{}-{}.txt", level->m_levelID.value(), std::string(level->m_levelName))).string();
 }
 
 static void saveMacro(GJGameLevel* level) {
