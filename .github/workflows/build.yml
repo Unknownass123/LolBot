@@ -16,6 +16,7 @@ jobs:
       - uses: geode-sdk/build-geode-mod@main
         with:
           target: ${{ matrix.config.target }}
+          combine: true
   package:
     needs: [build]
     runs-on: ubuntu-latest
