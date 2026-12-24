@@ -158,14 +158,13 @@ class $modify(HackScheduler, CCScheduler) {
 class $modify(HackPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
-        auto menu = this->getChildByID("left-button-menu");
-        if (!menu) return;
         auto button = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Hack"), this, menu_selector(HackPauseLayer::onHack)
         );
-        button->setID("hack-button"_spr);
+        auto menu = CCMenu::create();
         menu->addChild(button);
-        menu->updateLayout();
+        menu->setPosition({ 100.f, CCDirector::sharedDirector()->getWinSize().height - 30.f });
+        this->addChild(menu, 100);
     }
 
     void onHack(CCObject*) {
