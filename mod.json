@@ -1,0 +1,51 @@
+{
+  "geode": "6.1.0",
+  "gd": {
+    "win": "2.2091",
+    "android32": "2.2091",
+    "android64": "2.2091"
+  },
+  "id": "me.minihack",
+  "name": "Mini Hack",
+  "version": "v1.3.0",
+  "developer": "me",
+  "description": "Noclip, speedhack and replays with safe mode.",
+  "settings": {
+    "noclip": {
+      "type": "bool",
+      "name": "Noclip",
+      "default": false
+    },
+    "speed": {
+      "type": "float",
+      "name": "Speed",
+      "default": 1.0,
+      "min": 0.1,
+      "max": 3.0
+    },
+    "record": {
+      "type": "bool",
+      "name": "Record replay",
+      "default": false
+    },
+    "play": {
+      "type": "bool",
+      "name": "Play replay",
+      "default": false
+    },
+    "fps": {
+      "type": "int",
+      "name": "FPS limit (0 = game default)",
+      "default": 0,
+      "min": 0,
+      "max": 360
+    },
+    "tps": {
+      "type": "int",
+      "name": "TPS (normal is 240)",
+      "default": 240,
+      "min": 60,
+      "max": 480
+    }
+  }
+}
