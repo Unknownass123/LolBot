@@ -15,9 +15,11 @@
 using namespace geode::prelude;
 
 static bool flag(char const* key) { return Mod::get()->getSettingValue<bool>(key); }
-static float speed() { return static_cast<float>(Mod::get()->getSettingValue<double>("speed")); }
-static int tps() { return static_cast<int>(Mod::get()->getSettingValue<int64_t>("tps")); }
-static int fps() { return static_cast<int>(Mod::get()->getSettingValue<int64_t>("fps")); }
+static float rawSpeed() { return static_cast<float>(Mod::get()->getSettingValue<double>("speed")); }
+// Each hack reports the game's normal value while its box is unchecked
+static float speed() { return flag("speed-on") ? rawSpeed() : 1.f; }
+static int tps() { return flag("tps-on") ? static_cast<int>(Mod::get()->getSettingValue<int64_t>("tps")) : 240; }
+static int fps() { return flag("fps-on") ? static_cast<int>(Mod::get()->getSettingValue<int64_t>("fps")) : 0; }
 
 // ---------- replay ----------
 enum class Mode { Off, Record, Play };
@@ -150,7 +152,6 @@ protected:
 
     // Type any number; it is capped at 900000
     void numberBox(char const* name, char const* key, int low, float y) {
-        label(name, 40.f, y, .45f)->setAnchorPoint({ 0.f, .5f });
         auto input = TextInput::create(130.f, "0");
         input->setCommonFilter(CommonFilter::Uint);
         input->setString(fmt::format("{}", Mod::get()->getSettingValue<int64_t>(key)));
@@ -272,10 +273,12 @@ protected:
         toggle("Noclip", "noclip", 45.f, 180.f);
         toggle("Frame stepper", "stepper", 205.f, 180.f);
         toggle("Extrapolation", "extrapolate", 45.f, 150.f);
-        label("Speed", 40.f, 115.f, .45f)->setAnchorPoint({ 0.f, .5f });
-        auto shown = label(fmt::format("{:.1f}x", speed()), 220.f, 115.f, .45f);
+        toggle("Speed", "speed-on", 30.f, 115.f);
+        toggle("FPS", "fps-on", 30.f, 75.f);
+        toggle("TPS", "tps-on", 30.f, 35.f);
+        auto shown = label(fmt::format("{:.1f}x", rawSpeed()), 220.f, 115.f, .45f);
         auto change = [shown](int d) {
-            int tenths = std::clamp(static_cast<int>(std::round(speed() * 10)) + d, 1, 30);
+            int tenths = std::clamp(static_cast<int>(std::round(rawSpeed() * 10)) + d, 1, 30);
             Mod::get()->setSettingValue<double>("speed", tenths / 10.0);
             shown->setString(fmt::format("{:.1f}x", tenths / 10.0).c_str());
         };
@@ -479,6 +482,11 @@ class $modify(HackPlayLayer, PlayLayer) {
     // Safe mode: attempts that used a hack don't save progress
     void destroyPlayer(PlayerObject* player, GameObject* object) {
         if (flag("noclip") && object != m_anticheatSpike) return;
+        // A death means the playback has drifted, so stop the macro
+        if (g_mode == Mode::Play && object != m_anticheatSpike) {
+            g_mode = Mode::Off;
+            note("Macro stopped: the player died", false);
+        }
         bool old = m_isTestMode;
         if (m_fields->used) m_isTestMode = true;
         PlayLayer::destroyPlayer(player, object);
@@ -505,12 +513,17 @@ class $modify(HackPlayLayer, PlayLayer) {
 class $modify(HackScheduler, CCScheduler) {
     void update(float dt) {
         float s = speed();
+        auto director = CCDirector::sharedDirector();
+        static double normalInterval = 0; // saved while the FPS bypass is on
         if (fps() > 0) {
-            auto director = CCDirector::sharedDirector();
+            if (normalInterval == 0) normalInterval = director->getAnimationInterval();
             double interval = 1.0 / fps();
-            if (std::abs(director->getAnimationInterval() - interval) > 1e-6) {
+            if (std::abs(director->getAnimationInterval() - interval) > 1e-9) {
                 director->setAnimationInterval(interval);
             }
+        } else if (normalInterval != 0) {
+            director->setAnimationInterval(normalInterval);
+            normalInterval = 0;
         }
         auto level = PlayLayer::get();
         if (level && level->m_uiLayer) {
