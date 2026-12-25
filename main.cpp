@@ -394,7 +394,7 @@ protected:
         auto line = CCLayerColor::create({ 0, 230, 255, 160 }, 340.f, 1.f);
         line->setPosition({ 20.f, 193.f });
         m_mainLayer->addChild(line);
-        label("MINI HACK", 190.f, 240.f, .55f)->setColor(cyan);
+        label("LOLBOT", 190.f, 240.f, .55f)->setColor(cyan);
         button("Macro", 95.f, 212.f, .6f, [this] { showTab(0); });
         button("Hacks", 190.f, 212.f, .6f, [this] { showTab(1); });
         button("Visual", 285.f, 212.f, .6f, [this] { showTab(2); });
@@ -795,7 +795,7 @@ class $modify(HackPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
         auto button = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Hack"), this, menu_selector(HackPauseLayer::onHack)
+            ButtonSprite::create("LolBot"), this, menu_selector(HackPauseLayer::onHack)
         );
         auto menu = CCMenu::create();
         menu->addChild(button);

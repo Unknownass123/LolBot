@@ -4,10 +4,10 @@
     "win": "2.2091",
     "android": "2.2091"
   },
-  "id": "me.minihack",
-  "name": "Mini Hack",
-  "version": "v1.8.0",
-  "developer": "me",
+  "id": "unknownas.lolbot",
+  "name": "LolBot",
+  "version": "v2.0.0",
+  "developer": "Unknownas",
   "description": "Noclip, speedhack and replays with safe mode.",
   "settings": {
     "noclip": {
