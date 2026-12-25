@@ -450,7 +450,7 @@ protected:
 
         m_page = 2;
         toggle("Show hitboxes", "hitboxes", 40.f, 170.f);
-        toggle("Show layout (reopen level)", "layout", 40.f, 138.f);
+        toggle("Show layout", "layout", 40.f, 138.f);
         toggle("Click between steps", "cbs", 40.f, 100.f);
         toggle("Click on steps", "cos", 40.f, 68.f);
         label("Unticked click boxes keep your game setting", 190.f, 32.f, .28f)->setColor(cyan);
@@ -594,7 +594,7 @@ class $modify(HackPlayLayer, PlayLayer) {
     struct Fields {
         bool used = false;
         std::map<CheckpointObject*, std::array<PlayerState, 2>> saves;
-        bool hitboxes = false;
+        CCDrawNode* boxes = nullptr; // our own hitbox drawing
     };
 
     // Practice fix: remember the exact player state at each checkpoint while recording
@@ -638,24 +638,60 @@ class $modify(HackPlayLayer, PlayLayer) {
     void postUpdate(float dt) {
         if (cheating()) m_fields->used = true;
         PlayLayer::postUpdate(dt);
-        if (!m_debugDrawNode) return;
-        if (flag("hitboxes")) {
-            m_isDebugDrawEnabled = true;
-            m_debugDrawNode->setVisible(true);
-            this->updateDebugDraw();
-            m_fields->hitboxes = true;
-        } else if (m_fields->hitboxes) {
-            m_isDebugDrawEnabled = false;
-            m_debugDrawNode->setVisible(false);
-            m_fields->hitboxes = false;
-        }
+        drawAids();
     }
 
-    // Layout mode: hide decoration as the level loads
-    void addObject(GameObject* object) {
-        PlayLayer::addObject(object);
-        if (flag("layout") && object && object->m_objectType == GameObjectType::Decoration) {
-            object->m_isHide = true;
+    void drawBox(CCRect const& r, ccColor4F const& color) {
+        CCPoint points[4] = {
+            { r.getMinX(), r.getMinY() }, { r.getMaxX(), r.getMinY() },
+            { r.getMaxX(), r.getMaxY() }, { r.getMinX(), r.getMaxY() }
+        };
+        m_fields->boxes->drawPolygon(points, 4, { 0.f, 0.f, 0.f, 0.f }, .5f, color);
+    }
+
+    // The game only draws hitboxes in some modes, so draw them ourselves.
+    // Layout mode makes decoration see-through after the game has styled it.
+    void drawAids() {
+        if (!m_fields->boxes && m_objectLayer) {
+            m_fields->boxes = CCDrawNode::create();
+            m_objectLayer->addChild(m_fields->boxes, 10000);
+        }
+        if (!m_fields->boxes) return;
+        m_fields->boxes->clear();
+        bool boxes = flag("hitboxes");
+        bool layout = flag("layout");
+        if ((!boxes && !layout) || !m_player1 || !m_objects) return;
+
+        float center = m_player1->getPositionX();
+        for (auto object : CCArrayExt<GameObject*>(m_objects)) {
+            if (std::abs(object->getPositionX() - center) > 700.f) continue;
+            auto type = object->m_objectType;
+            if (type == GameObjectType::Decoration) {
+                if (!layout) continue;
+                object->setOpacity(0);
+                if (object->m_glowSprite) object->m_glowSprite->setOpacity(0);
+                if (object->m_colorSprite) object->m_colorSprite->setOpacity(0);
+                continue;
+            }
+            if (!boxes) continue;
+            ccColor4F color = { 0.f, 1.f, 0.f, 1.f }; // orbs, pads, portals
+            if (type == GameObjectType::Solid || type == GameObjectType::Slope) color = { 0.f, .4f, 1.f, 1.f };
+            if (type == GameObjectType::Hazard || type == GameObjectType::AnimatedHazard) color = { 1.f, 0.f, 0.f, 1.f };
+            float radius = object->m_objectRadius * std::max(std::abs(object->getScaleX()), std::abs(object->getScaleY()));
+            if (radius > 0.f) { // saw blades are circles
+                CCPoint points[20];
+                for (int n = 0; n < 20; n++) {
+                    float angle = n * 6.2831853f / 20.f;
+                    points[n] = object->getPosition() + CCPoint { std::cos(angle), std::sin(angle) } * radius;
+                }
+                m_fields->boxes->drawPolygon(points, 20, { 0.f, 0.f, 0.f, 0.f }, .5f, color);
+            } else {
+                drawBox(object->getObjectRect(), color);
+            }
+        }
+        if (boxes) {
+            drawBox(m_player1->getObjectRect(), { 1.f, 1.f, 0.f, 1.f });
+            if (m_player2 && m_player2->isVisible()) drawBox(m_player2->getObjectRect(), { 1.f, 1.f, 0.f, 1.f });
         }
     }
 
