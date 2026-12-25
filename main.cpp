@@ -7,6 +7,7 @@
 #include <Geode/ui/Notification.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <sstream>
+#include <filesystem>
 #include <fstream>
 #include <set>
 #include <map>
@@ -46,6 +47,9 @@ static std::string macroLevel;
 static bool g_unsaved = false;
 static int g_tab = 0;
 static size_t nextInput = 0;
+static std::string g_selected;       // name of the macro in use
+static bool g_continuing = false;    // play the macro, then record after it
+static std::vector<Input> g_base;    // the macro as it was before continuing
 static bool injecting = false;
 static bool resetting = false;
 static bool stepRequested = false;
@@ -56,15 +60,9 @@ static bool cheating() {
     return flag("hitboxes") || flag("layout") || flag("noclip") || flag("stepper") || speed() != 1.f || tps() != 240 || g_mode != Mode::Off;
 }
 
-static int slot() { return static_cast<int>(Mod::get()->getSavedValue<int64_t>("slot", 1)); }
+
 
 // Slot 1 keeps the old file name, so earlier replays still load
-static std::string macroPath(GJGameLevel* level) {
-    std::string suffix = slot() == 1 ? "" : fmt::format("-slot{}", slot());
-    return (Mod::get()->getSaveDir() /
-        fmt::format("{}-{}{}.mhr", level->m_levelID.value(), std::string(level->m_levelName), suffix)).string();
-}
-
 static void writeInputs(std::ostream& out) {
     out.precision(17);
     for (auto& i : macro) {
@@ -92,20 +90,73 @@ static bool hasMacro(GJGameLevel* level) {
 }
 
 // Saving only happens when the Save button is pressed
-static void saveMacro(GJGameLevel* level) {
-    std::ofstream out(macroPath(level));
-    writeInputs(out);
-    out.close();
-    if (!out) return note("Could not save the macro", false);
-    g_unsaved = false;
-    note(fmt::format("Saved to slot {}", slot()), true);
+static std::string safeName(std::string const& text) {
+    std::string out;
+    for (char c : text) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == ' ' || c == '-' || c == '_') out += c;
+    }
+    return out;
 }
 
-static void loadMacro(GJGameLevel* level) {
-    std::ifstream in(macroPath(level));
-    readInputs(in);
-    macroLevel = levelKey(level);
-    g_unsaved = false;
+static std::filesystem::path macroDir(GJGameLevel* level) {
+    return std::filesystem::path(Mod::get()->getSaveDir().string()) / "macros" / safeName(levelKey(level));
+}
+
+static std::filesystem::path macroFile(GJGameLevel* level, std::string const& name) {
+    return macroDir(level) / (name + ".mhr");
+}
+
+static std::vector<std::string> listMacros(GJGameLevel* level) {
+    std::error_code error;
+    auto dir = macroDir(level);
+    std::filesystem::create_directories(dir, error);
+    // Move macros from the old numbered slots into the list
+    auto root = std::filesystem::path(Mod::get()->getSaveDir().string());
+    for (int n = 1; n <= 5; n++) {
+        auto suffix = n == 1 ? std::string() : fmt::format("-slot{}", n);
+        auto old = root / (levelKey(level) + suffix + ".mhr");
+        auto target = dir / fmt::format("slot {}.mhr", n);
+        if (std::filesystem::exists(old, error) && !std::filesystem::exists(target, error)) {
+            std::filesystem::rename(old, target, error);
+        }
+    }
+    std::vector<std::string> names;
+    for (auto const& entry : std::filesystem::directory_iterator(dir, error)) {
+        if (entry.path().extension() == ".mhr") names.push_back(entry.path().stem().string());
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+// Buttons still held after all inputs up to a tick
+static std::set<std::pair<int, bool>> heldAt(std::vector<Input> const& inputs, int tick) {
+    std::set<std::pair<int, bool>> held;
+    for (auto const& i : inputs) {
+        if (i.tick > tick) break;
+        if (i.down) held.insert({ i.button, i.p1 });
+        else held.erase({ i.button, i.p1 });
+    }
+    return held;
+}
+
+// Adds the part of another macro that comes after the end of the current one
+static bool combine(std::vector<Input> const& other) {
+    if (macro.empty()) return false;
+    Input end = macro.back();
+    size_t first = 0;
+    while (first < other.size() && other[first].tick <= end.tick) ++first;
+    if (first == other.size()) return false;
+    auto mine = heldAt(macro, end.tick);
+    auto theirs = heldAt(other, end.tick);
+    for (auto const& [button, p1] : mine) {
+        if (!theirs.count({ button, p1 })) macro.push_back({ end.tick + 1, button, false, p1, end.x, end.y, end.vy });
+    }
+    for (auto const& [button, p1] : theirs) {
+        if (!mine.count({ button, p1 })) macro.push_back({ end.tick + 1, button, true, p1, end.x, end.y, end.vy });
+    }
+    macro.insert(macro.end(), other.begin() + first, other.end());
+    g_unsaved = true;
+    return true;
 }
 
 // ---------- menu ----------
@@ -113,9 +164,15 @@ class HackPopup : public Popup {
 protected:
     PauseLayer* m_pause = nullptr;
     CCLabelBMFont* m_info = nullptr;
-    CCLabelBMFont* m_slot = nullptr;
     CCLabelBMFont* m_speedText = nullptr;
     std::vector<CCNode*> m_pages[3];
+    TextInput* m_name = nullptr;
+    CCLabelBMFont* m_rows[3] = {};
+    CCNode* m_use[3] = {};
+    CCLabelBMFont* m_pageText = nullptr;
+    std::string m_pending;   // action waiting for a second tap
+    int m_listPage = 0;
+    bool m_combining = false;
     int m_page = -1; // -1 means visible on every tab
     bool m_discard = false;
 
@@ -132,13 +189,14 @@ protected:
         return l;
     }
 
-    void button(char const* text, float x, float y, float scale, std::function<void()> action) {
+    CCNode* button(char const* text, float x, float y, float scale, std::function<void()> action) {
         auto sprite = ButtonSprite::create(text, "bigFont.fnt", "GJ_button_05.png", .8f);
         sprite->setScale(scale);
         auto item = CCMenuItemExt::createSpriteExtra(sprite, [action](CCMenuItemSpriteExtra*) { action(); });
         item->setPosition({ x, y });
         m_buttonMenu->addChild(item);
         track(item);
+        return item;
     }
 
     void toggle(char const* name, char const* key, float x, float y) {
@@ -178,13 +236,92 @@ protected:
         m_speedText->setString(fmt::format("{:.1f}x", rounded).c_str());
     }
 
+    bool confirm(std::string const& key, char const* warning) {
+        if (m_pending == key) {
+            m_pending.clear();
+            return true;
+        }
+        m_pending = key;
+        note(warning, false);
+        return false;
+    }
+
     void refresh() {
         std::string state = g_mode == Mode::Record ? "Recording" : g_mode == Mode::Play ? "Playing" : "Idle";
         size_t count = hasMacro(level()) ? macro.size() : 0;
         auto info = fmt::format("{} | Inputs: {}{}", state, count, count && g_unsaved ? " | Not saved" : "");
         m_info->setString(info.c_str());
-        bool used = std::ifstream(macroPath(level())).good();
-        m_slot->setString(fmt::format("Slot {} ({})", slot(), used ? "saved" : "empty").c_str());
+
+        auto names = listMacros(level());
+        int pages = std::max(1, static_cast<int>((names.size() + 2) / 3));
+        m_listPage = std::clamp(m_listPage, 0, pages - 1);
+        for (int i = 0; i < 3; i++) {
+            size_t index = m_listPage * 3 + i;
+            bool exists = index < names.size();
+            std::string text = exists ? names[index] : (index == 0 ? "No saved macros" : "");
+            if (exists && names[index] == g_selected) text = "> " + text;
+            m_rows[i]->setString(text.c_str());
+            m_use[i]->setVisible(exists && g_tab == 0);
+        }
+        m_pageText->setString(fmt::format("{}/{}", m_listPage + 1, pages).c_str());
+    }
+
+    // Tapping a row loads it, or adds it on to the current macro
+    void useRow(int row) {
+        auto names = listMacros(level());
+        size_t index = m_listPage * 3 + row;
+        if (index >= names.size()) return;
+        auto name = names[index];
+        if (!m_combining && g_unsaved && !macro.empty() && !confirm("use" + name, "Not saved! Tap again to discard")) return;
+        auto backup = macro;
+        std::ifstream in(macroFile(level(), name));
+        readInputs(in);
+        g_mode = Mode::Off;
+        if (m_combining) {
+            auto other = macro;
+            macro = backup;
+            m_combining = false;
+            bool added = combine(other);
+            note(added ? "Combined. Tap Save to keep it" : "That one ends before yours, nothing to add", added);
+        } else {
+            macroLevel = levelKey(level());
+            g_selected = name;
+            g_unsaved = false;
+            m_name->setString(name);
+        }
+        refresh();
+    }
+
+    void save() {
+        if (!hasMacro(level())) return note("Nothing to save", false);
+        auto names = listMacros(level());
+        auto name = safeName(m_name->getString());
+        for (int n = 1; name.empty(); n++) {
+            auto candidate = fmt::format("macro {}", n);
+            if (std::find(names.begin(), names.end(), candidate) == names.end()) name = candidate;
+        }
+        bool exists = std::find(names.begin(), names.end(), name) != names.end();
+        if (exists && !confirm("save" + name, "Name taken. Tap Save again to replace")) return;
+        std::ofstream out(macroFile(level(), name));
+        writeInputs(out);
+        out.close();
+        if (!out) return note("Could not save the macro", false);
+        g_selected = name;
+        g_unsaved = false;
+        m_name->setString(name);
+        note("Saved " + name, true);
+        refresh();
+    }
+
+    void remove() {
+        if (g_selected.empty()) return note("Pick a macro first", false);
+        if (!confirm("delete" + g_selected, "Tap Delete again to remove it")) return;
+        std::error_code error;
+        std::filesystem::remove(macroFile(level(), g_selected), error);
+        g_selected.clear();
+        g_unsaved = hasMacro(level()); // it now exists only in memory
+        m_name->setString("");
+        refresh();
     }
 
     void showTab(int tab) {
@@ -192,25 +329,27 @@ protected:
         for (int i = 0; i < 3; i++) {
             for (auto node : m_pages[i]) node->setVisible(i == tab);
         }
+        refresh(); // hides the buttons of empty rows
     }
 
-    void startReplay(Mode mode) {
-        if (g_mode == mode) { // the button reads Stop
+    void startReplay(Mode mode, bool carryOn = false) {
+        bool running = carryOn ? g_continuing && g_mode != Mode::Off : g_mode == mode;
+        if (running) { // the button reads Stop
             g_mode = Mode::Off;
+            g_continuing = false;
             return this->onClose(nullptr);
         }
         if (mode == Mode::Play) {
-            if (!hasMacro(level())) loadMacro(level());
-            if (macro.empty()) return note("No macro to play", false);
+            if (!hasMacro(level())) return note("Pick or record a macro first", false);
         } else {
-            if (g_unsaved && !macro.empty() && !m_discard) {
-                m_discard = true;
-                return note("Not saved! Tap Record again to discard", false);
-            }
+            if (g_unsaved && !macro.empty() && !confirm("record", "Not saved! Tap Record again to discard")) return;
             macro.clear();
             macroLevel = levelKey(level());
+            g_selected.clear();
             g_unsaved = false;
         }
+        g_continuing = carryOn;
+        if (carryOn) g_base = macro;
         g_mode = mode;
         // Copy first: closing destroys this popup
         auto pause = m_pause;
@@ -221,8 +360,7 @@ protected:
     }
 
     void exportMacro() {
-        if (!hasMacro(level())) loadMacro(level());
-        if (macro.empty()) return note("No macro to export", false);
+        if (!hasMacro(level())) return note("Pick or record a macro first", false);
         std::ostringstream out;
         writeInputs(out);
         geode::utils::clipboard::write(out.str());
@@ -240,6 +378,8 @@ protected:
         g_mode = Mode::Off;
         macroLevel = levelKey(level());
         g_unsaved = true;
+        g_selected.clear();
+        m_name->setString("");
         note("Imported. Tap Save to keep it", true);
         refresh();
     }
@@ -260,32 +400,36 @@ protected:
         button("Visual", 285.f, 212.f, .6f, [this] { showTab(2); });
 
         m_page = 0;
-        button(g_mode == Mode::Record ? "Stop" : "Record", 130.f, 170.f, .85f, [this] { startReplay(Mode::Record); });
-        button(g_mode == Mode::Play ? "Stop" : "Play", 250.f, 170.f, .85f, [this] { startReplay(Mode::Play); });
-        m_info = label("", 190.f, 135.f, .35f);
-        m_slot = label("", 190.f, 102.f, .4f);
-        auto pick = [this](int d) {
-            Mod::get()->setSavedValue<int64_t>("slot", std::clamp(slot() + d, 1, 5));
-            // An unsaved macro stays in memory so it can be saved to the new slot
-            if (!g_unsaved) macro.clear();
-            if (g_mode == Mode::Play) g_mode = Mode::Off;
-            refresh();
-        };
-        button("<", 80.f, 102.f, .55f, [pick] { pick(-1); });
-        button(">", 300.f, 102.f, .55f, [pick] { pick(1); });
-        button("Save", 65.f, 50.f, .6f, [this] {
-            if (!hasMacro(level())) return note("Nothing to save", false);
-            saveMacro(level());
-            refresh();
+        bool carrying = g_continuing && g_mode != Mode::Off;
+        button(g_mode == Mode::Record && !carrying ? "Stop" : "Record", 80.f, 171.f, .65f, [this] { startReplay(Mode::Record); });
+        button(g_mode == Mode::Play && !carrying ? "Stop" : "Play", 180.f, 171.f, .65f, [this] { startReplay(Mode::Play); });
+        button(carrying ? "Stop" : "Continue", 290.f, 171.f, .65f, [this] { startReplay(Mode::Play, true); });
+        m_info = label("", 190.f, 147.f, .3f);
+        m_name = TextInput::create(230.f, "Macro name");
+        m_name->setCommonFilter(CommonFilter::Any);
+        m_name->setString(g_selected);
+        m_name->setScale(.7f);
+        m_name->setPosition({ 140.f, 123.f });
+        m_mainLayer->addChild(m_name);
+        track(m_name);
+        button("Save", 290.f, 123.f, .55f, [this] { save(); });
+        for (int i = 0; i < 3; i++) {
+            float y = 96.f - 24.f * i;
+            m_rows[i] = label("", 30.f, y, .35f);
+            m_rows[i]->setAnchorPoint({ 0.f, .5f });
+            m_use[i] = button("Use", 270.f, y, .4f, [this, i] { useRow(i); });
+        }
+        button("<", 335.f, 96.f, .45f, [this] { --m_listPage; refresh(); });
+        m_pageText = label("", 335.f, 72.f, .3f);
+        button(">", 335.f, 48.f, .45f, [this] { ++m_listPage; refresh(); });
+        button("Combine", 62.f, 22.f, .45f, [this] {
+            if (!hasMacro(level())) return note("Pick the first macro, then Combine", false);
+            m_combining = true;
+            note("Now tap Use on the macro to add", true);
         });
-        button("Load", 140.f, 50.f, .6f, [this] {
-            loadMacro(level());
-            g_mode = Mode::Off;
-            note(macro.empty() ? "This slot is empty" : "Macro loaded", !macro.empty());
-            refresh();
-        });
-        button("Export", 225.f, 50.f, .6f, [this] { exportMacro(); });
-        button("Import", 315.f, 50.f, .6f, [this] { importMacro(); });
+        button("Delete", 150.f, 22.f, .45f, [this] { remove(); });
+        button("Export", 232.f, 22.f, .45f, [this] { exportMacro(); });
+        button("Import", 315.f, 22.f, .45f, [this] { importMacro(); });
 
         m_page = 1;
         toggle("Noclip", "noclip", 45.f, 180.f);
@@ -363,6 +507,20 @@ class $modify(HackBase, GJBaseGameLayer) {
             injecting = true;
             GJBaseGameLayer::handleButton(i.down, i.button, i.p1);
             injecting = false;
+        }
+        // Continue: once the last input has played, hand control back and record
+        if (g_continuing && nextInput >= macro.size() && (macro.empty() || now >= macro.back().tick)) {
+            g_mode = Mode::Record;
+            for (auto const& [button, p1] : heldAt(macro, now)) {
+                auto player = p1 ? m_player1 : m_player2;
+                auto pos = player->getPosition();
+                macro.push_back({ now, button, false, p1, pos.x, pos.y, player->m_yVelocity });
+                injecting = true;
+                GJBaseGameLayer::handleButton(false, button, p1);
+                injecting = false;
+            }
+            g_unsaved = true;
+            note("Your turn: recording", true);
         }
     }
 
@@ -508,6 +666,11 @@ class $modify(HackPlayLayer, PlayLayer) {
         m_fields->used = cheating();
         nextInput = 0;
         int now = m_gameState.m_currentProgress;
+        if (g_continuing && g_mode == Mode::Record && now == 0) {
+            // Died after taking over: replay the original part and try again
+            macro = g_base;
+            g_mode = Mode::Play;
+        }
         if (g_mode == Mode::Play) {
             if (!hasMacro(m_level)) g_mode = Mode::Off;
             while (now > 0 && nextInput < macro.size() && macro[nextInput].tick <= now) ++nextInput;
