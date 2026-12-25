@@ -6,7 +6,7 @@
   },
   "id": "unknownas.lolbot",
   "name": "LolBot",
-  "version": "v2.0.0",
+  "version": "v2.1.0",
   "developer": "Unknownas",
   "description": "Noclip, speedhack and replays with safe mode.",
   "settings": {
@@ -86,5 +86,10 @@
       "name": "Safe mode",
       "default": true
     }
+  },
+  "resources": {
+    "files": [
+      "logo.png"
+    ]
   }
 }
