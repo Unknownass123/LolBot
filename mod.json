@@ -6,7 +6,7 @@
   },
   "id": "me.minihack",
   "name": "Mini Hack",
-  "version": "v1.6.0",
+  "version": "v1.8.0",
   "developer": "me",
   "description": "Noclip, speedhack and replays with safe mode.",
   "settings": {
@@ -60,6 +60,31 @@
       "type": "bool",
       "name": "TPS bypass",
       "default": false
+    },
+    "hitboxes": {
+      "type": "bool",
+      "name": "Show hitboxes",
+      "default": false
+    },
+    "layout": {
+      "type": "bool",
+      "name": "Show layout",
+      "default": false
+    },
+    "cbs": {
+      "type": "bool",
+      "name": "Click between steps",
+      "default": false
+    },
+    "cos": {
+      "type": "bool",
+      "name": "Click on steps",
+      "default": false
+    },
+    "safe-mode": {
+      "type": "bool",
+      "name": "Safe mode",
+      "default": true
     }
   }
 }

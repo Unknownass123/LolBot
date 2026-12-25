@@ -49,9 +49,11 @@ static size_t nextInput = 0;
 static bool injecting = false;
 static bool resetting = false;
 static bool stepRequested = false;
+static bool normalCBS = false; // the game's own click settings for this level
+static bool normalCOS = false;
 
 static bool cheating() {
-    return flag("noclip") || flag("stepper") || speed() != 1.f || tps() != 240 || g_mode != Mode::Off;
+    return flag("hitboxes") || flag("layout") || flag("noclip") || flag("stepper") || speed() != 1.f || tps() != 240 || g_mode != Mode::Off;
 }
 
 static int slot() { return static_cast<int>(Mod::get()->getSavedValue<int64_t>("slot", 1)); }
@@ -112,7 +114,8 @@ protected:
     PauseLayer* m_pause = nullptr;
     CCLabelBMFont* m_info = nullptr;
     CCLabelBMFont* m_slot = nullptr;
-    std::vector<CCNode*> m_pages[2];
+    CCLabelBMFont* m_speedText = nullptr;
+    std::vector<CCNode*> m_pages[3];
     int m_page = -1; // -1 means visible on every tab
     bool m_discard = false;
 
@@ -130,7 +133,7 @@ protected:
     }
 
     void button(char const* text, float x, float y, float scale, std::function<void()> action) {
-        auto sprite = ButtonSprite::create(text);
+        auto sprite = ButtonSprite::create(text, "bigFont.fnt", "GJ_button_05.png", .8f);
         sprite->setScale(scale);
         auto item = CCMenuItemExt::createSpriteExtra(sprite, [action](CCMenuItemSpriteExtra*) { action(); });
         item->setPosition({ x, y });
@@ -168,6 +171,13 @@ protected:
 
     GJGameLevel* level() { return PlayLayer::get()->m_level; }
 
+    void onSpeed(CCObject* sender) {
+        float value = .1f + static_cast<SliderThumb*>(sender)->getValue() * 2.9f;
+        double rounded = std::round(value * 10) / 10.0;
+        Mod::get()->setSettingValue<double>("speed", rounded);
+        m_speedText->setString(fmt::format("{:.1f}x", rounded).c_str());
+    }
+
     void refresh() {
         std::string state = g_mode == Mode::Record ? "Recording" : g_mode == Mode::Play ? "Playing" : "Idle";
         size_t count = hasMacro(level()) ? macro.size() : 0;
@@ -179,7 +189,7 @@ protected:
 
     void showTab(int tab) {
         g_tab = tab;
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < 3; i++) {
             for (auto node : m_pages[i]) node->setVisible(i == tab);
         }
     }
@@ -237,9 +247,17 @@ protected:
     bool init(PauseLayer* pause) {
         if (!Popup::init(380.f, 260.f)) return false;
         m_pause = pause;
-        this->setTitle("Mini Hack");
-        button("Macro", 135.f, 212.f, .6f, [this] { showTab(0); });
-        button("Hacks", 245.f, 212.f, .6f, [this] { showTab(1); });
+        ccColor3B const cyan = { 0, 230, 255 };
+        auto panel = CCLayerColor::create({ 8, 12, 28, 235 }, 368.f, 248.f);
+        panel->setPosition({ 6.f, 6.f });
+        m_mainLayer->addChild(panel);
+        auto line = CCLayerColor::create({ 0, 230, 255, 160 }, 340.f, 1.f);
+        line->setPosition({ 20.f, 193.f });
+        m_mainLayer->addChild(line);
+        label("MINI HACK", 190.f, 240.f, .55f)->setColor(cyan);
+        button("Macro", 95.f, 212.f, .6f, [this] { showTab(0); });
+        button("Hacks", 190.f, 212.f, .6f, [this] { showTab(1); });
+        button("Visual", 285.f, 212.f, .6f, [this] { showTab(2); });
 
         m_page = 0;
         button(g_mode == Mode::Record ? "Stop" : "Record", 130.f, 170.f, .85f, [this] { startReplay(Mode::Record); });
@@ -273,19 +291,25 @@ protected:
         toggle("Noclip", "noclip", 45.f, 180.f);
         toggle("Frame stepper", "stepper", 205.f, 180.f);
         toggle("Extrapolation", "extrapolate", 45.f, 150.f);
+        toggle("Safe mode", "safe-mode", 205.f, 150.f);
         toggle("Speed", "speed-on", 30.f, 115.f);
         toggle("FPS", "fps-on", 30.f, 75.f);
         toggle("TPS", "tps-on", 30.f, 35.f);
-        auto shown = label(fmt::format("{:.1f}x", rawSpeed()), 220.f, 115.f, .45f);
-        auto change = [shown](int d) {
-            int tenths = std::clamp(static_cast<int>(std::round(rawSpeed() * 10)) + d, 1, 30);
-            Mod::get()->setSettingValue<double>("speed", tenths / 10.0);
-            shown->setString(fmt::format("{:.1f}x", tenths / 10.0).c_str());
-        };
-        button("-", 160.f, 115.f, .55f, [change] { change(-1); });
-        button("+", 285.f, 115.f, .55f, [change] { change(1); });
+        m_speedText = label(fmt::format("{:.1f}x", rawSpeed()), 320.f, 115.f, .45f);
+        auto slider = Slider::create(this, menu_selector(HackPopup::onSpeed), .7f);
+        slider->setValue((rawSpeed() - .1f) / 2.9f); // the bar runs from 0.1x to 3x
+        slider->setPosition({ 205.f, 115.f });
+        m_mainLayer->addChild(slider);
+        track(slider);
         numberBox("FPS", "fps", 0, 75.f);
         numberBox("TPS", "tps", 60, 35.f);
+
+        m_page = 2;
+        toggle("Show hitboxes", "hitboxes", 40.f, 170.f);
+        toggle("Show layout (reopen level)", "layout", 40.f, 138.f);
+        toggle("Click between steps", "cbs", 40.f, 100.f);
+        toggle("Click on steps", "cos", 40.f, 68.f);
+        label("Unticked click boxes keep your game setting", 190.f, 32.f, .28f)->setColor(cyan);
 
         refresh();
         showTab(g_tab);
@@ -367,6 +391,9 @@ class $modify(HackBase, GJBaseGameLayer) {
             GJBaseGameLayer::update(dt);
             return;
         }
+        // Click on steps wins if both are ticked
+        m_clickOnSteps = flag("cos") || (!flag("cbs") && normalCOS);
+        m_clickBetweenSteps = !flag("cos") && (flag("cbs") || normalCBS);
         auto f = m_fields.self();
         if (f->shifted) {
             shiftVisuals(f->p1, f->p2, f->layer);
@@ -409,6 +436,7 @@ class $modify(HackPlayLayer, PlayLayer) {
     struct Fields {
         bool used = false;
         std::map<CheckpointObject*, std::array<PlayerState, 2>> saves;
+        bool hitboxes = false;
     };
 
     // Practice fix: remember the exact player state at each checkpoint while recording
@@ -437,6 +465,8 @@ class $modify(HackPlayLayer, PlayLayer) {
 
     void setupHasCompleted() {
         PlayLayer::setupHasCompleted();
+        normalCBS = m_clickBetweenSteps;
+        normalCOS = m_clickOnSteps;
         if (!m_uiLayer) return;
         auto button = CCMenuItemExt::createSpriteExtra(ButtonSprite::create("Step"),
             [](CCMenuItemSpriteExtra*) { stepRequested = true; });
@@ -450,6 +480,25 @@ class $modify(HackPlayLayer, PlayLayer) {
     void postUpdate(float dt) {
         if (cheating()) m_fields->used = true;
         PlayLayer::postUpdate(dt);
+        if (!m_debugDrawNode) return;
+        if (flag("hitboxes")) {
+            m_isDebugDrawEnabled = true;
+            m_debugDrawNode->setVisible(true);
+            this->updateDebugDraw();
+            m_fields->hitboxes = true;
+        } else if (m_fields->hitboxes) {
+            m_isDebugDrawEnabled = false;
+            m_debugDrawNode->setVisible(false);
+            m_fields->hitboxes = false;
+        }
+    }
+
+    // Layout mode: hide decoration as the level loads
+    void addObject(GameObject* object) {
+        PlayLayer::addObject(object);
+        if (flag("layout") && object && object->m_objectType == GameObjectType::Decoration) {
+            object->m_isHide = true;
+        }
     }
 
     void resetLevel() {
@@ -488,14 +537,14 @@ class $modify(HackPlayLayer, PlayLayer) {
             note("Macro stopped: the player died", false);
         }
         bool old = m_isTestMode;
-        if (m_fields->used) m_isTestMode = true;
+        if (flag("safe-mode") && m_fields->used) m_isTestMode = true;
         PlayLayer::destroyPlayer(player, object);
         m_isTestMode = old;
     }
 
     void levelComplete() {
         bool old = m_isTestMode;
-        if (m_fields->used || cheating()) m_isTestMode = true;
+        if (flag("safe-mode") && (m_fields->used || cheating())) m_isTestMode = true;
         if (g_mode == Mode::Record) {
             g_mode = Mode::Off;
             note("Finished. Open Hack and tap Save", true);
