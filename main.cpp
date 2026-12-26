@@ -5,9 +5,13 @@
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/GeodeUI.hpp>
+#include <Geode/utils/file.hpp>
+#include <Geode/utils/async.hpp>
 #include <Geode/ui/Notification.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <sstream>
+#include <Geode/utils/file.hpp>
+#include <Geode/utils/async.hpp>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -412,25 +416,69 @@ protected:
         if (!hasMacro(level())) return note("Pick or record a macro first", false);
         std::ostringstream out;
         writeInputs(out);
-        geode::utils::clipboard::write(out.str());
-        note("Macro copied to clipboard", true);
+        auto data = out.str();
+        geode::utils::file::FilePickOptions options;
+        auto name = safeName(g_selected.empty() ? "lolbot macro" : g_selected) + ".txt";
+        options.defaultPath = asp::fs::Path{ name };
+        geode::async::spawn(
+            geode::utils::file::pick(geode::utils::file::PickMode::SaveFile, options),
+            [data](geode::utils::file::PickResult result) {
+                if (result.isErr()) return note("Could not open the file picker", false);
+                if (!result.unwrap().has_value()) return; // cancelled
+                std::ofstream file(result.unwrap().value().string());
+                file << data;
+                file.close();
+                note(file ? "Macro exported" : "Could not write that file", static_cast<bool>(file));
+            }
+        );
     }
 
     void importMacro() {
-        auto backup = macro;
-        std::istringstream in(geode::utils::clipboard::read());
-        readInputs(in);
-        if (macro.empty()) {
-            macro = backup;
-            return note("No macro in clipboard", false);
-        }
-        g_mode = Mode::Off;
-        macroLevel = levelKey(level());
-        g_unsaved = true;
-        g_selected.clear();
-        m_name->setString("");
-        note("Imported. Tap Save to keep it", true);
-        refresh();
+        Ref<HackPopup> self = this; // the picker answers later
+        auto key = levelKey(level());
+        geode::async::spawn(
+            geode::utils::file::pick(geode::utils::file::PickMode::OpenFile, {}),
+            [self, key](geode::utils::file::PickResult result) {
+                if (result.isErr()) return note("Could not open the file picker", false);
+                if (!result.unwrap().has_value()) return; // cancelled
+                auto path = result.unwrap().value().string();
+                std::ifstream file(path);
+                if (!file) return note("Could not read that file", false);
+                auto backup = macro;
+                readInputs(file);
+                if (macro.empty()) {
+                    macro = backup;
+                    return note("That file is not a LolBot macro", false);
+                }
+                g_mode = Mode::Off;
+                macroLevel = key;
+                g_unsaved = true;
+                g_selected.clear();
+                if (!self->getParent() || levelKey(self->level()) != key) {
+                    return note("Imported, but not saved. Tap Save to keep it", false);
+                }
+                // Save it straight into this level's macro list, without replacing one
+                auto base = safeName(std::filesystem::path(path).stem().string());
+                if (base.empty()) base = "imported";
+                auto name = base;
+                std::error_code error;
+                for (int n = 2; std::filesystem::exists(macroFile(self->level(), name), error); n++) {
+                    name = fmt::format("{} {}", base, n);
+                }
+                std::filesystem::create_directories(macroDir(self->level()), error);
+                std::ofstream saved(macroFile(self->level(), name));
+                writeInputs(saved);
+                saved.close();
+                if (!saved) return note("Imported, but saving failed. Tap Save", false);
+                g_selected = name;
+                g_unsaved = false;
+                note("Imported and saved as " + name, true);
+                if (self->getParent()) {
+                    self->m_name->setString(g_selected);
+                    self->refresh();
+                }
+            }
+        );
     }
 
     bool init(PauseLayer* pause) {
@@ -482,8 +530,8 @@ protected:
             if (auto popup = HackPopup::create(pause)) popup->show();
         });
 
-        button("<", 252.f, 262.f, .45f, [this] { showTab((g_tab + 2) % 3); });
-        button(">", 433.f, 262.f, .45f, [this] { showTab((g_tab + 1) % 3); });
+        button("<", 252.f, 262.f, .45f, [this] { showTab(g_tab == 0 ? 1 : 0); });
+        button(">", 433.f, 262.f, .45f, [this] { showTab(g_tab == 0 ? 1 : 0); });
 
         m_page = 0;
         title("Cheats", 342.f, 262.f);
@@ -500,7 +548,7 @@ protected:
         toggle("Show layout", "layout", 260.f, 185.f);
 
         m_page = 2;
-        title("Macros", 342.f, 262.f);
+        title("Load Macro", 342.f, 262.f);
         m_name = TextInput::create(180.f, "Macro name");
         m_name->setCommonFilter(CommonFilter::Any);
         m_name->setString(g_selected);
@@ -526,6 +574,7 @@ protected:
         button("Import", 390.f, 34.f, .5f, [this] { importMacro(); });
 
         m_page = -1;
+        if (g_tab == 2) g_tab = 0; // the list only opens from Load
         refresh();
         showTab(g_tab);
         return true;
@@ -618,6 +667,8 @@ class $modify(HackBase, GJBaseGameLayer) {
 
     void update(float dt) {
         if (!inLevel() || !m_player1 || !m_player2 || !m_objectLayer) {
+            // The patched game still needs a step count on this path
+            if (physicsOn()) g_expectedTicks = static_cast<uint32_t>(std::round(dt * tps()));
             GJBaseGameLayer::update(dt);
             return;
         }
