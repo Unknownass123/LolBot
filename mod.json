@@ -6,7 +6,7 @@
   },
   "id": "unknownas.lolbot",
   "name": "LolBot",
-  "version": "v3.0.0",
+  "version": "v3.1.0",
   "developer": "Unknownas",
   "description": "Noclip, speedhack and replays with safe mode.",
   "settings": {
@@ -73,6 +73,36 @@
       "default": 240,
       "min": 60,
       "max": 100000
+    },
+    "cps": {
+      "type": "bool",
+      "name": "CPS counter",
+      "default": false
+    },
+    "clicks": {
+      "type": "bool",
+      "name": "Show clicks",
+      "default": false
+    },
+    "respawn": {
+      "type": "bool",
+      "name": "Instant respawn",
+      "default": false
+    },
+    "startpos": {
+      "type": "bool",
+      "name": "StartPos switcher",
+      "default": false
+    },
+    "nodeath": {
+      "type": "bool",
+      "name": "No death effect",
+      "default": false
+    },
+    "nomirror": {
+      "type": "bool",
+      "name": "No mirror",
+      "default": false
     }
   },
   "resources": {

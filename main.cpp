@@ -10,6 +10,9 @@
 #include <Geode/ui/Notification.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <sstream>
+#include <deque>
+#include <chrono>
+#include <Geode/modify/PlayerObject.hpp>
 #include <Geode/utils/file.hpp>
 #include <Geode/utils/async.hpp>
 #include <filesystem>
@@ -100,12 +103,25 @@ static bool g_continuing = false;    // play the macro, then record after it
 static std::vector<Input> g_base;    // the macro as it was before continuing
 static bool injecting = false;
 static bool resetting = false;
+
+// ---------- click counter ----------
+static std::deque<std::chrono::steady_clock::time_point> g_recentClicks;
+static int g_totalClicks = 0;
+static bool g_holding = false;
+
+static void trackClick(bool down, int button) {
+    if (button != static_cast<int>(PlayerButton::Jump)) return;
+    g_holding = down;
+    if (!down) return;
+    ++g_totalClicks;
+    g_recentClicks.push_back(std::chrono::steady_clock::now());
+}
 static bool stepRequested = false;
 static bool normalCBS = false; // the game's own click settings for this level
 static bool normalCOS = false;
 
 static bool cheating() {
-    return flag("hitboxes") || flag("layout") || flag("noclip") || flag("stepper") || speed() != 1.f || tps() != 240 || g_mode != Mode::Off;
+    return flag("nomirror") || flag("hitboxes") || flag("layout") || flag("noclip") || flag("stepper") || speed() != 1.f || tps() != 240 || g_mode != Mode::Off;
 }
 
 
@@ -543,9 +559,14 @@ protected:
         toggle("Click on steps", "cos", 260.f, 45.f);
 
         m_page = 1;
-        title("Visual", 342.f, 262.f);
-        toggle("Show hitboxes", "hitboxes", 260.f, 220.f);
-        toggle("Show layout", "layout", 260.f, 185.f);
+        title("Extras", 342.f, 262.f);
+        char const* extras[8][2] = {
+            { "Show hitboxes", "hitboxes" }, { "Show layout", "layout" },
+            { "CPS counter", "cps" }, { "Show clicks", "clicks" },
+            { "Instant respawn", "respawn" }, { "StartPos switcher", "startpos" },
+            { "No death effect", "nodeath" }, { "No mirror", "nomirror" },
+        };
+        for (int i = 0; i < 8; i++) toggle(extras[i][0], extras[i][1], 260.f, 228.f - 28.f * i);
 
         m_page = 2;
         title("Load Macro", 342.f, 262.f);
@@ -609,6 +630,7 @@ class $modify(HackBase, GJBaseGameLayer) {
                     pos.x, pos.y, player->m_yVelocity });
             }
         }
+        if (inLevel()) trackClick(down, button);
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
     }
 
@@ -624,6 +646,7 @@ class $modify(HackBase, GJBaseGameLayer) {
                 player->setPosition({ i.x, i.y });
                 player->m_yVelocity = i.vy;
             }
+            trackClick(i.down, i.button);
             injecting = true;
             GJBaseGameLayer::handleButton(i.down, i.button, i.p1);
             injecting = false;
@@ -644,6 +667,12 @@ class $modify(HackBase, GJBaseGameLayer) {
         }
     }
 
+
+    // No mirror: block flipping, but always allow flipping back
+    void toggleFlipped(bool flip, bool noEffects) {
+        if (flip && flag("nomirror")) return;
+        GJBaseGameLayer::toggleFlipped(flip, noEffects);
+    }
 
     double getModifiedDelta(float dt) {
         if (!physicsOn() || !inLevel()) return GJBaseGameLayer::getModifiedDelta(dt);
@@ -730,6 +759,12 @@ class $modify(HackPlayLayer, PlayLayer) {
         bool used = false;
         std::map<CheckpointObject*, std::array<PlayerState, 2>> saves;
         CCDrawNode* boxes = nullptr; // our own hitbox drawing
+        CCLabelBMFont* cps = nullptr;
+        CCLabelBMFont* click = nullptr;
+        CCLabelBMFont* startText = nullptr;
+        CCMenu* startMenu = nullptr;
+        std::vector<StartPosObject*> starts;
+        int start = -1;
     };
 
     // Practice fix: remember the exact player state at each checkpoint while recording
@@ -768,12 +803,94 @@ class $modify(HackPlayLayer, PlayLayer) {
         menu->setPosition({ CCDirector::sharedDirector()->getWinSize().width - 50.f, 70.f });
         menu->setVisible(flag("stepper"));
         m_uiLayer->addChild(menu, 100, 7301);
+        setupHud();
+    }
+
+    void addObject(GameObject* object) {
+        PlayLayer::addObject(object);
+        if (object && object->m_objectID == 31) m_fields->starts.push_back(static_cast<StartPosObject*>(object));
+    }
+
+    CCLabelBMFont* hudLabel(float x, float y, float scale) {
+        auto text = CCLabelBMFont::create("", "bigFont.fnt");
+        text->setScale(scale);
+        text->setPosition({ x, y });
+        text->setOpacity(200);
+        m_uiLayer->addChild(text, 100);
+        return text;
+    }
+
+    void setupHud() {
+        auto f = m_fields.self();
+        auto win = CCDirector::sharedDirector()->getWinSize();
+        f->cps = hudLabel(10.f, win.height - 30.f, .35f);
+        f->cps->setAnchorPoint({ 0.f, .5f });
+        f->click = hudLabel(40.f, 40.f, .5f);
+
+        std::sort(f->starts.begin(), f->starts.end(), [](StartPosObject* a, StartPosObject* b) {
+            return a->getPositionX() < b->getPositionX();
+        });
+        for (int i = 0; i < static_cast<int>(f->starts.size()); i++) {
+            if (f->starts[i] == m_startPosObject) f->start = i;
+        }
+        f->startMenu = CCMenu::create();
+        f->startMenu->setPosition({ 0.f, 0.f });
+        for (int d : { -1, 1 }) {
+            auto item = CCMenuItemExt::createSpriteExtra(ButtonSprite::create(d < 0 ? "<" : ">"),
+                [this, d](CCMenuItemSpriteExtra*) { switchStart(d); });
+            item->setPosition({ win.width / 2.f + 55.f * d, 22.f });
+            item->setScale(.6f);
+            item->m_baseScale = .6f;
+            f->startMenu->addChild(item);
+        }
+        m_uiLayer->addChild(f->startMenu, 100);
+        f->startText = hudLabel(win.width / 2.f, 22.f, .4f);
+        updateHud();
+    }
+
+    // -1 is the normal start of the level
+    void switchStart(int direction) {
+        auto f = m_fields.self();
+        int count = static_cast<int>(f->starts.size());
+        if (count == 0) return;
+        if (m_isPracticeMode) return note("Leave practice mode to switch StartPos", false);
+        f->start += direction;
+        if (f->start >= count) f->start = -1;
+        if (f->start < -1) f->start = count - 1;
+        auto object = f->start >= 0 ? f->starts[f->start] : nullptr;
+        CCPoint position = object ? object->getPosition() : CCPoint { 0.f, 105.f };
+        g_mode = Mode::Off;
+        m_startPosObject = object;
+        m_isTestMode = object != nullptr;
+        m_player1->setStartPos(position);
+        m_player2->setStartPos(position);
+        this->resetLevel();
+        this->startMusic();
+    }
+
+    void updateHud() {
+        auto f = m_fields.self();
+        if (!f->cps) return;
+        auto now = std::chrono::steady_clock::now();
+        while (!g_recentClicks.empty() && now - g_recentClicks.front() > std::chrono::seconds(1)) {
+            g_recentClicks.pop_front();
+        }
+        f->cps->setVisible(flag("cps"));
+        f->cps->setString(fmt::format("CPS: {}  Clicks: {}", g_recentClicks.size(), g_totalClicks).c_str());
+        f->click->setVisible(flag("clicks"));
+        f->click->setString("CLICK");
+        f->click->setColor(g_holding ? ccColor3B { 0, 255, 80 } : ccColor3B { 255, 255, 255 });
+        bool starts = flag("startpos") && !f->starts.empty();
+        f->startMenu->setVisible(starts);
+        f->startText->setVisible(starts);
+        f->startText->setString(fmt::format("{}/{}", f->start + 1, f->starts.size()).c_str());
     }
 
     void postUpdate(float dt) {
         if (cheating()) m_fields->used = true;
         PlayLayer::postUpdate(dt);
         drawAids();
+        updateHud();
     }
 
     void drawBox(CCRect const& r, ccColor4F const& color) {
@@ -831,6 +948,9 @@ class $modify(HackPlayLayer, PlayLayer) {
     }
 
     void resetLevel() {
+        g_recentClicks.clear();
+        g_totalClicks = 0;
+        g_holding = false;
         resetting = true;
         PlayLayer::resetLevel();
         resetting = false;
@@ -873,6 +993,16 @@ class $modify(HackPlayLayer, PlayLayer) {
         bool old = m_isTestMode;
         if (flag("safe-mode") && m_fields->used) m_isTestMode = true;
         PlayLayer::destroyPlayer(player, object);
+        // Instant respawn: swap the game's delayed reset for an immediate one
+        if (flag("respawn")) {
+            if (auto wait = this->getActionByTag(0x10)) {
+                this->stopAction(wait);
+                auto quick = CCSequence::createWithTwoActions(CCDelayTime::create(.05f),
+                    CCCallFunc::create(this, callfunc_selector(PlayLayer::delayedResetLevel)));
+                quick->setTag(0x10);
+                this->runAction(quick);
+            }
+        }
         m_isTestMode = old;
     }
 
@@ -894,6 +1024,12 @@ class $modify(HackPlayLayer, PlayLayer) {
 };
 
 static bool physicsPatchMade = false;
+
+class $modify(HackPlayer, PlayerObject) {
+    void playDeathEffect() {
+        if (!flag("nodeath")) PlayerObject::playDeathEffect();
+    }
+};
 
 class $modify(HackScheduler, CCScheduler) {
     void update(float dt) {
