@@ -14,14 +14,57 @@
 #include <map>
 #include <array>
 
+#ifdef GEODE_IS_ANDROID64
+#include <dlfcn.h>
+#endif
+
 using namespace geode::prelude;
 
 static bool flag(char const* key) { return Mod::get()->getSettingValue<bool>(key); }
 static float rawSpeed() { return static_cast<float>(Mod::get()->getSettingValue<double>("speed")); }
 // Each hack reports the game's normal value while its box is unchecked
 static float speed() { return flag("speed-on") ? rawSpeed() : 1.f; }
-static int tps() { return flag("tps-on") ? static_cast<int>(Mod::get()->getSettingValue<int64_t>("tps")) : 240; }
-static int fps() { return flag("fps-on") ? static_cast<int>(Mod::get()->getSettingValue<int64_t>("fps")) : 0; }
+// Physics bypass adapted from Eclipse Menu (src/hacks/Global/TPSBypass.cpp),
+// Eclipse Public License 2.0, https://www.eclipse.org/legal/epl-2.0/
+// A patch makes GJBaseGameLayer::update read its step count from here.
+static uint32_t g_expectedTicks = 1;
+
+static Patch* physicsPatch() {
+#ifdef GEODE_IS_ANDROID64
+    static Patch* patch = []() -> Patch* {
+        auto func = reinterpret_cast<uint8_t*>(dlsym(RTLD_DEFAULT, "_ZN15GJBaseGameLayer6updateEf"));
+        if (!func) return nullptr;
+        static uint8_t const pattern[] = { 0x0B, 0x19, 0x2B, 0x1E, 0x0F, 0x10, 0x62, 0x1E, 0x00, 0x10, 0x2E, 0x1E };
+        auto end = func + 0x500;
+        auto found = std::search(func, end, std::begin(pattern), std::end(pattern));
+        if (found == end) return nullptr;
+
+        std::vector<uint8_t> bytes;
+        auto emit = [&bytes](uint32_t op) {
+            for (int i = 0; i < 4; i++) bytes.push_back((op >> (i * 8)) & 0xff);
+        };
+        auto address = reinterpret_cast<uint64_t>(&g_expectedTicks);
+        for (uint32_t part = 0; part < 4; part++) { // mov x9, address
+            uint32_t base = part == 0 ? 0xD2800000u : 0xF2800000u;
+            emit(base | (part << 21) | (static_cast<uint32_t>((address >> (16 * part)) & 0xffff) << 5) | 9u);
+        }
+        emit(0xB9400120u); // ldr w0, [x9]
+        emit(0x14000000u | ((0x2c - 20) / 4)); // b past the game's own calculation
+
+        auto result = Mod::get()->patch(static_cast<void*>(found), bytes);
+        if (!result) return nullptr;
+        auto made = result.unwrap();
+        (void) made->disable();
+        return made;
+    }();
+    return patch;
+#else
+    return nullptr;
+#endif
+}
+
+static bool physicsOn() { return flag("physics-on") && PlayLayer::get() && physicsPatch(); }
+static int tps() { return physicsOn() ? static_cast<int>(Mod::get()->getSettingValue<int64_t>("physics")) : 240; }
 
 // ---------- replay ----------
 enum class Mode { Off, Record, Play };
@@ -181,17 +224,34 @@ protected:
         if (m_page >= 0) m_pages[m_page].push_back(node);
     }
 
+    static bool bright() { return Mod::get()->getSavedValue<bool>("bright", false); }
+
     CCLabelBMFont* label(std::string const& text, float x, float y, float scale) {
         auto l = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
         l->setScale(scale);
         l->setPosition({ x, y });
-        m_mainLayer->addChild(l);
+        m_mainLayer->addChild(l, 2);
         track(l);
         return l;
     }
 
+    void title(char const* text, float x, float y) {
+        auto l = CCLabelBMFont::create(text, "goldFont.fnt");
+        l->setScale(.65f);
+        l->setPosition({ x, y });
+        m_mainLayer->addChild(l, 2);
+        track(l);
+    }
+
+    // Flat colour blocks, no gradient
+    void block(float x, float y, float width, float height, ccColor3B c) {
+        auto layer = CCLayerColor::create({ c.r, c.g, c.b, 255 }, width, height);
+        layer->setPosition({ x, y });
+        m_mainLayer->addChild(layer, 1);
+    }
+
     CCNode* button(char const* text, float x, float y, float scale, std::function<void()> action) {
-        auto sprite = ButtonSprite::create(text, "bigFont.fnt", "GJ_button_05.png", .8f);
+        auto sprite = ButtonSprite::create(text);
         sprite->setScale(scale);
         auto item = CCMenuItemExt::createSpriteExtra(sprite, [action](CCMenuItemSpriteExtra*) { action(); });
         item->setPosition({ x, y });
@@ -202,30 +262,18 @@ protected:
 
     void toggle(char const* name, char const* key, float x, float y) {
         std::string setting = key;
-        auto item = CCMenuItemExt::createTogglerWithStandardSprites(.6f, [setting](CCMenuItemToggler* t) {
-            Mod::get()->setSettingValue<bool>(setting, !t->isToggled());
+        auto item = CCMenuItemExt::createTogglerWithStandardSprites(.6f, [this, setting](CCMenuItemToggler* t) {
+            bool on = !t->isToggled();
+            Mod::get()->setSettingValue<bool>(setting, on);
+            if (on && setting == "physics-on" && !physicsPatch()) {
+                note("Physics bypass can't start on this game version", false);
+            }
         });
         item->toggle(flag(key));
         item->setPosition({ x, y });
         m_buttonMenu->addChild(item);
         track(item);
-        label(name, x + 18.f, y, .4f)->setAnchorPoint({ 0.f, .5f });
-    }
-
-    // Type any number; it is capped at 900000
-    void numberBox(char const* name, char const* key, int low, float y) {
-        auto input = TextInput::create(130.f, "0");
-        input->setCommonFilter(CommonFilter::Uint);
-        input->setString(fmt::format("{}", Mod::get()->getSettingValue<int64_t>(key)));
-        input->setScale(.75f);
-        input->setPosition({ 220.f, y });
-        std::string setting = key;
-        input->setCallback([setting, low](std::string const& text) {
-            int value = geode::utils::numFromString<int>(text).unwrapOr(-1);
-            if (value >= low) Mod::get()->setSettingValue<int64_t>(setting, std::min(value, 900000));
-        });
-        m_mainLayer->addChild(input);
-        track(input);
+        label(name, x + 17.f, y, .35f)->setAnchorPoint({ 0.f, .5f });
     }
 
     GJGameLevel* level() { return PlayLayer::get()->m_level; }
@@ -250,7 +298,7 @@ protected:
     void refresh() {
         std::string state = g_mode == Mode::Record ? "Recording" : g_mode == Mode::Play ? "Playing" : "Idle";
         size_t count = hasMacro(level()) ? macro.size() : 0;
-        auto info = fmt::format("{} | Inputs: {}{}", state, count, count && g_unsaved ? " | Not saved" : "");
+        auto info = fmt::format("{} | Actions: {}{}", state, count, count && g_unsaved ? " | Not saved" : "");
         m_info->setString(info.c_str());
 
         auto names = listMacros(level());
@@ -262,7 +310,7 @@ protected:
             std::string text = exists ? names[index] : (index == 0 ? "No saved macros" : "");
             if (exists && names[index] == g_selected) text = "> " + text;
             m_rows[i]->setString(text.c_str());
-            m_use[i]->setVisible(exists && g_tab == 0);
+            m_use[i]->setVisible(exists && g_tab == 2);
         }
         m_pageText->setString(fmt::format("{}/{}", m_listPage + 1, pages).c_str());
     }
@@ -386,76 +434,98 @@ protected:
     }
 
     bool init(PauseLayer* pause) {
-        if (!Popup::init(380.f, 260.f)) return false;
+        if (!Popup::init(460.f, 290.f)) return false;
         m_pause = pause;
-        ccColor3B const cyan = { 0, 230, 255 };
-        auto panel = CCLayerColor::create({ 8, 12, 28, 235 }, 368.f, 248.f);
-        panel->setPosition({ 6.f, 6.f });
-        m_mainLayer->addChild(panel);
-        auto line = CCLayerColor::create({ 0, 230, 255, 160 }, 340.f, 1.f);
-        line->setPosition({ 20.f, 193.f });
-        m_mainLayer->addChild(line);
-        label("LOLBOT", 190.f, 240.f, .55f)->setColor(cyan);
-        button("Macro", 95.f, 212.f, .6f, [this] { showTab(0); });
-        button("Hacks", 190.f, 212.f, .6f, [this] { showTab(1); });
-        button("Visual", 285.f, 212.f, .6f, [this] { showTab(2); });
+        m_bgSprite->setVisible(false);
+        bool light = bright();
+        ccColor3B back = light ? ccColor3B { 225, 227, 235 } : ccColor3B { 24, 24, 30 };
+        ccColor3B card = light ? ccColor3B { 165, 170, 190 } : ccColor3B { 44, 44, 56 };
+        block(0.f, 0.f, 460.f, 290.f, back);
+        block(10.f, 150.f, 215.f, 130.f, card);  // macro
+        block(10.f, 10.f, 215.f, 132.f, card);   // bypass
+        block(235.f, 10.f, 215.f, 270.f, card);  // paged settings
+        m_buttonMenu->setZOrder(3); // keep buttons above the colour blocks
+
+        m_page = -1; // left side is always visible
+        title("Macro", 117.f, 265.f);
+        m_info = label("", 117.f, 246.f, .28f);
+        bool carrying = g_continuing && g_mode != Mode::Off;
+        button(g_mode == Mode::Record && !carrying ? "Stop" : "Record", 60.f, 220.f, .65f, [this] { startReplay(Mode::Record); });
+        button(g_mode == Mode::Play && !carrying ? "Stop" : "Play", 175.f, 220.f, .65f, [this] { startReplay(Mode::Play); });
+        button(carrying ? "Stop" : "Continue", 117.f, 193.f, .5f, [this] { startReplay(Mode::Play, true); });
+        button("Save", 50.f, 166.f, .55f, [this] { save(); });
+        button("Load", 117.f, 166.f, .55f, [this] { showTab(2); });
+        button("Delete", 185.f, 166.f, .55f, [this] { remove(); });
+
+        title("Bypass", 117.f, 128.f);
+        toggle("Physics", "physics-on", 28.f, 102.f);
+        auto input = TextInput::create(110.f, "TPS");
+        input->setCommonFilter(CommonFilter::Uint);
+        input->setString(fmt::format("{}", Mod::get()->getSettingValue<int64_t>("physics")));
+        input->setScale(.7f);
+        input->setPosition({ 175.f, 102.f });
+        input->setCallback([](std::string const& text) {
+            int value = geode::utils::numFromString<int>(text).unwrapOr(-1);
+            if (value >= 60) Mod::get()->setSettingValue<int64_t>("physics", std::min(value, 100000));
+        });
+        m_mainLayer->addChild(input, 2);
+        toggle("Speed", "speed-on", 28.f, 72.f);
+        m_speedText = label(fmt::format("{:.1f}x", rawSpeed()), 190.f, 72.f, .4f);
+        auto slider = Slider::create(this, menu_selector(HackPopup::onSpeed), .6f);
+        slider->setValue((rawSpeed() - .1f) / 2.9f);
+        slider->setPosition({ 117.f, 50.f });
+        m_mainLayer->addChild(slider, 2);
+        button(light ? "Dark theme" : "Bright theme", 117.f, 26.f, .45f, [this, light] {
+            Mod::get()->setSavedValue<bool>("bright", !light);
+            auto pause = m_pause; // closing destroys this popup
+            this->onClose(nullptr);
+            if (auto popup = HackPopup::create(pause)) popup->show();
+        });
+
+        button("<", 252.f, 262.f, .45f, [this] { showTab((g_tab + 2) % 3); });
+        button(">", 433.f, 262.f, .45f, [this] { showTab((g_tab + 1) % 3); });
 
         m_page = 0;
-        bool carrying = g_continuing && g_mode != Mode::Off;
-        button(g_mode == Mode::Record && !carrying ? "Stop" : "Record", 80.f, 171.f, .65f, [this] { startReplay(Mode::Record); });
-        button(g_mode == Mode::Play && !carrying ? "Stop" : "Play", 180.f, 171.f, .65f, [this] { startReplay(Mode::Play); });
-        button(carrying ? "Stop" : "Continue", 290.f, 171.f, .65f, [this] { startReplay(Mode::Play, true); });
-        m_info = label("", 190.f, 147.f, .3f);
-        m_name = TextInput::create(230.f, "Macro name");
+        title("Cheats", 342.f, 262.f);
+        toggle("Noclip", "noclip", 260.f, 220.f);
+        toggle("Safe mode", "safe-mode", 260.f, 185.f);
+        toggle("Frame stepper", "stepper", 260.f, 150.f);
+        toggle("Extrapolation", "extrapolate", 260.f, 115.f);
+        toggle("Click between steps", "cbs", 260.f, 80.f);
+        toggle("Click on steps", "cos", 260.f, 45.f);
+
+        m_page = 1;
+        title("Visual", 342.f, 262.f);
+        toggle("Show hitboxes", "hitboxes", 260.f, 220.f);
+        toggle("Show layout", "layout", 260.f, 185.f);
+
+        m_page = 2;
+        title("Macros", 342.f, 262.f);
+        m_name = TextInput::create(180.f, "Macro name");
         m_name->setCommonFilter(CommonFilter::Any);
         m_name->setString(g_selected);
         m_name->setScale(.7f);
-        m_name->setPosition({ 140.f, 123.f });
-        m_mainLayer->addChild(m_name);
+        m_name->setPosition({ 342.f, 232.f });
+        m_mainLayer->addChild(m_name, 2);
         track(m_name);
-        button("Save", 290.f, 123.f, .55f, [this] { save(); });
         for (int i = 0; i < 3; i++) {
-            float y = 96.f - 24.f * i;
-            m_rows[i] = label("", 30.f, y, .35f);
+            float y = 198.f - 30.f * i;
+            m_rows[i] = label("", 247.f, y, .33f);
             m_rows[i]->setAnchorPoint({ 0.f, .5f });
-            m_use[i] = button("Use", 270.f, y, .4f, [this, i] { useRow(i); });
+            m_use[i] = button("Use", 425.f, y, .4f, [this, i] { useRow(i); });
         }
-        button("<", 335.f, 96.f, .45f, [this] { --m_listPage; refresh(); });
-        m_pageText = label("", 335.f, 72.f, .3f);
-        button(">", 335.f, 48.f, .45f, [this] { ++m_listPage; refresh(); });
-        button("Combine", 62.f, 22.f, .45f, [this] {
+        button("Prev", 270.f, 100.f, .45f, [this] { --m_listPage; refresh(); });
+        m_pageText = label("", 342.f, 100.f, .35f);
+        button("Next", 415.f, 100.f, .45f, [this] { ++m_listPage; refresh(); });
+        button("Combine", 342.f, 68.f, .5f, [this] {
             if (!hasMacro(level())) return note("Pick the first macro, then Combine", false);
             m_combining = true;
             note("Now tap Use on the macro to add", true);
         });
-        button("Delete", 150.f, 22.f, .45f, [this] { remove(); });
-        button("Export", 232.f, 22.f, .45f, [this] { exportMacro(); });
-        button("Import", 315.f, 22.f, .45f, [this] { importMacro(); });
+        button("Export", 295.f, 34.f, .5f, [this] { exportMacro(); });
+        button("Import", 390.f, 34.f, .5f, [this] { importMacro(); });
 
-        m_page = 1;
-        toggle("Noclip", "noclip", 45.f, 180.f);
-        toggle("Frame stepper", "stepper", 205.f, 180.f);
-        toggle("Extrapolation", "extrapolate", 45.f, 150.f);
-        toggle("Safe mode", "safe-mode", 205.f, 150.f);
-        toggle("Speed", "speed-on", 30.f, 115.f);
-        toggle("FPS", "fps-on", 30.f, 75.f);
-        toggle("TPS", "tps-on", 30.f, 35.f);
-        m_speedText = label(fmt::format("{:.1f}x", rawSpeed()), 320.f, 115.f, .45f);
-        auto slider = Slider::create(this, menu_selector(HackPopup::onSpeed), .7f);
-        slider->setValue((rawSpeed() - .1f) / 2.9f); // the bar runs from 0.1x to 3x
-        slider->setPosition({ 205.f, 115.f });
-        m_mainLayer->addChild(slider);
-        track(slider);
-        numberBox("FPS", "fps", 0, 75.f);
-        numberBox("TPS", "tps", 60, 35.f);
-
-        m_page = 2;
-        toggle("Show hitboxes", "hitboxes", 40.f, 170.f);
-        toggle("Show layout", "layout", 40.f, 138.f);
-        toggle("Click between steps", "cbs", 40.f, 100.f);
-        toggle("Click on steps", "cos", 40.f, 68.f);
-        label("Unticked click boxes keep your game setting", 190.f, 32.f, .28f)->setColor(cyan);
-
+        m_page = -1;
         refresh();
         showTab(g_tab);
         return true;
@@ -475,7 +545,7 @@ public:
 
 // ---------- game hooks ----------
 class $modify(HackBase, GJBaseGameLayer) {
-    struct Fields { CCPoint p1, p2, layer, v1, v2, vl; bool shifted = false; };
+    struct Fields { CCPoint p1, p2, layer, v1, v2, vl; bool shifted = false; double carry = 0; };
 
     bool inLevel() { return static_cast<GJBaseGameLayer*>(PlayLayer::get()) == this; }
 
@@ -525,8 +595,9 @@ class $modify(HackBase, GJBaseGameLayer) {
         }
     }
 
+
     double getModifiedDelta(float dt) {
-        if (tps() == 240 || !inLevel()) return GJBaseGameLayer::getModifiedDelta(dt);
+        if (!physicsOn() || !inLevel()) return GJBaseGameLayer::getModifiedDelta(dt);
         if (m_resumeTimer > 0) {
             --m_resumeTimer;
             dt = 0.f;
@@ -562,11 +633,23 @@ class $modify(HackBase, GJBaseGameLayer) {
             if (!stepRequested) return;
             stepRequested = false;
             m_extraDelta = 0;
+            g_expectedTicks = 1;
             GJBaseGameLayer::update(1.f / tps());
             return;
         }
-        // At huge TPS, slow the game down instead of freezing it
-        if (tps() > 240) dt = std::min(dt, 2000.f / tps());
+        if (physicsOn()) {
+            // Whole steps of 1/TPS; carry the remainder to the next frame
+            f->carry += dt;
+            double step = std::min(m_gameState.m_timeWarp, 1.f) / static_cast<double>(tps());
+            double steps = std::round(f->carry / step);
+            if (steps > 4000) { // slow down rather than freeze
+                steps = 4000;
+                f->carry = steps * step;
+            }
+            f->carry -= steps * step;
+            g_expectedTicks = static_cast<uint32_t>(std::max(steps, 0.0));
+            dt = static_cast<float>(steps * step);
+        }
         auto before1 = m_player1->CCNode::getPosition();
         auto before2 = m_player2->CCNode::getPosition();
         auto beforeLayer = m_objectLayer->CCNode::getPosition();
@@ -759,21 +842,16 @@ class $modify(HackPlayLayer, PlayLayer) {
     }
 };
 
+static bool physicsPatchMade = false;
+
 class $modify(HackScheduler, CCScheduler) {
     void update(float dt) {
         float s = speed();
-        auto director = CCDirector::sharedDirector();
-        static double normalInterval = 0; // saved while the FPS bypass is on
-        // FPS bypass only inside a level; menus keep the normal rate
-        if (fps() > 0 && PlayLayer::get()) {
-            if (normalInterval == 0) normalInterval = director->getAnimationInterval();
-            double interval = 1.0 / fps();
-            if (std::abs(director->getAnimationInterval() - interval) > 1e-9) {
-                director->setAnimationInterval(interval);
-            }
-        } else if (normalInterval != 0) {
-            director->setAnimationInterval(normalInterval);
-            normalInterval = 0;
+        // The patch is only active while a level is open
+        if (auto patch = flag("physics-on") || physicsPatchMade ? physicsPatch() : nullptr) {
+            physicsPatchMade = true;
+            bool wanted = physicsOn();
+            if (patch->isEnabled() != wanted) (void) patch->toggle(wanted);
         }
         auto level = PlayLayer::get();
         if (level && level->m_uiLayer) {

@@ -6,7 +6,7 @@
   },
   "id": "unknownas.lolbot",
   "name": "LolBot",
-  "version": "v2.1.0",
+  "version": "v3.0.0",
   "developer": "Unknownas",
   "description": "Noclip, speedhack and replays with safe mode.",
   "settings": {
@@ -22,20 +22,6 @@
       "min": 0.1,
       "max": 3.0
     },
-    "fps": {
-      "type": "int",
-      "name": "FPS limit (0 = game default)",
-      "default": 0,
-      "min": 0,
-      "max": 900000
-    },
-    "tps": {
-      "type": "int",
-      "name": "TPS (normal is 240)",
-      "default": 240,
-      "min": 60,
-      "max": 900000
-    },
     "stepper": {
       "type": "bool",
       "name": "Frame stepper",
@@ -49,16 +35,6 @@
     "speed-on": {
       "type": "bool",
       "name": "Speedhack",
-      "default": false
-    },
-    "fps-on": {
-      "type": "bool",
-      "name": "FPS bypass",
-      "default": false
-    },
-    "tps-on": {
-      "type": "bool",
-      "name": "TPS bypass",
       "default": false
     },
     "hitboxes": {
@@ -85,6 +61,18 @@
       "type": "bool",
       "name": "Safe mode",
       "default": true
+    },
+    "physics-on": {
+      "type": "bool",
+      "name": "Physics bypass",
+      "default": false
+    },
+    "physics": {
+      "type": "int",
+      "name": "Physics TPS",
+      "default": 240,
+      "min": 60,
+      "max": 100000
     }
   },
   "resources": {
