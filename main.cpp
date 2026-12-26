@@ -108,6 +108,7 @@ static bool resetting = false;
 static std::deque<std::chrono::steady_clock::time_point> g_recentClicks;
 static int g_totalClicks = 0;
 static bool g_holding = false;
+static int g_fps = 0; // measured frames per second
 
 static void trackClick(bool down, int button) {
     if (button != static_cast<int>(PlayerButton::Jump)) return;
@@ -229,7 +230,7 @@ protected:
     PauseLayer* m_pause = nullptr;
     CCLabelBMFont* m_info = nullptr;
     CCLabelBMFont* m_speedText = nullptr;
-    std::vector<CCNode*> m_pages[3];
+    std::vector<CCNode*> m_pages[4];
     TextInput* m_name = nullptr;
     CCLabelBMFont* m_rows[3] = {};
     CCNode* m_use[3] = {};
@@ -395,7 +396,7 @@ protected:
 
     void showTab(int tab) {
         g_tab = tab;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             for (auto node : m_pages[i]) node->setVisible(i == tab);
         }
         refresh(); // hides the buttons of empty rows
@@ -546,8 +547,8 @@ protected:
             if (auto popup = HackPopup::create(pause)) popup->show();
         });
 
-        button("<", 252.f, 262.f, .45f, [this] { showTab(g_tab == 0 ? 1 : 0); });
-        button(">", 433.f, 262.f, .45f, [this] { showTab(g_tab == 0 ? 1 : 0); });
+        button("<", 252.f, 262.f, .45f, [this] { showTab(g_tab == 0 ? 3 : g_tab == 3 ? 1 : 0); });
+        button(">", 433.f, 262.f, .45f, [this] { showTab(g_tab == 0 ? 1 : g_tab == 1 ? 3 : 0); });
 
         m_page = 0;
         title("Cheats", 342.f, 262.f);
@@ -560,13 +561,51 @@ protected:
 
         m_page = 1;
         title("Extras", 342.f, 262.f);
-        char const* extras[8][2] = {
+        char const* extras[7][2] = {
             { "Show hitboxes", "hitboxes" }, { "Show layout", "layout" },
-            { "CPS counter", "cps" }, { "Show clicks", "clicks" },
+            { "Show clicks", "clicks" },
             { "Instant respawn", "respawn" }, { "StartPos switcher", "startpos" },
             { "No death effect", "nodeath" }, { "No mirror", "nomirror" },
         };
-        for (int i = 0; i < 8; i++) toggle(extras[i][0], extras[i][1], 260.f, 228.f - 28.f * i);
+        for (int i = 0; i < 7; i++) toggle(extras[i][0], extras[i][1], 260.f, 228.f - 28.f * i);
+
+        m_page = 3;
+        title("Labels", 342.f, 262.f);
+        toggle("Show FPS", "fps-label", 260.f, 232.f);
+        toggle("Show TPS", "tps-label", 260.f, 206.f);
+        toggle("Show CPS", "cps", 260.f, 180.f);
+        toggle("Noclip stats", "noclip-stats", 260.f, 154.f);
+        toggle("Custom text", "custom-label", 260.f, 128.f);
+        auto custom = TextInput::create(180.f, "Your text");
+        custom->setCommonFilter(CommonFilter::Any);
+        custom->setString(Mod::get()->getSavedValue<std::string>("custom-text", ""));
+        custom->setScale(.7f);
+        custom->setPosition({ 342.f, 100.f });
+        custom->setCallback([](std::string const& text) {
+            Mod::get()->setSavedValue<std::string>("custom-text", text);
+        });
+        m_mainLayer->addChild(custom, 2);
+        track(custom);
+
+        static char const* corners[4] = { "Top left", "Top right", "Bottom left", "Bottom right" };
+        auto saved = [](char const* key, int fallback) {
+            return static_cast<int>(Mod::get()->getSavedValue<int64_t>(key, fallback));
+        };
+        auto cornerText = label(corners[saved("label-corner", 1) % 4], 325.f, 68.f, .35f);
+        button("Move", 418.f, 68.f, .45f, [cornerText, saved] {
+            int next = (saved("label-corner", 1) + 1) % 4;
+            Mod::get()->setSavedValue<int64_t>("label-corner", next);
+            cornerText->setString(corners[next]);
+        });
+        auto nudge = [this, saved](char const* text, float x, char const* key, int by) {
+            button(text, x, 34.f, .45f, [saved, key, by] {
+                Mod::get()->setSavedValue<int64_t>(key, saved(key, 0) + by);
+            });
+        };
+        nudge("X-", 265.f, "label-x", -10);
+        nudge("X+", 313.f, "label-x", 10);
+        nudge("Y-", 371.f, "label-y", -10);
+        nudge("Y+", 419.f, "label-y", 10);
 
         m_page = 2;
         title("Load Macro", 342.f, 262.f);
@@ -759,7 +798,10 @@ class $modify(HackPlayLayer, PlayLayer) {
         bool used = false;
         std::map<CheckpointObject*, std::array<PlayerState, 2>> saves;
         CCDrawNode* boxes = nullptr; // our own hitbox drawing
-        CCLabelBMFont* cps = nullptr;
+        CCLabelBMFont* stats = nullptr;
+        int deaths = 0, deadTicks = 0, lastDead = -10, startTick = 0;
+        std::chrono::steady_clock::time_point measured;
+        int measuredTick = 0, tpsNow = 0;
         CCLabelBMFont* click = nullptr;
         CCLabelBMFont* startText = nullptr;
         CCMenu* startMenu = nullptr;
@@ -823,8 +865,7 @@ class $modify(HackPlayLayer, PlayLayer) {
     void setupHud() {
         auto f = m_fields.self();
         auto win = CCDirector::sharedDirector()->getWinSize();
-        f->cps = hudLabel(10.f, win.height - 30.f, .35f);
-        f->cps->setAnchorPoint({ 0.f, .5f });
+        f->stats = hudLabel(0.f, 0.f, .35f);
         f->click = hudLabel(40.f, 40.f, .5f);
 
         std::sort(f->starts.begin(), f->starts.end(), [](StartPosObject* a, StartPosObject* b) {
@@ -846,6 +887,39 @@ class $modify(HackPlayLayer, PlayLayer) {
         m_uiLayer->addChild(f->startMenu, 100);
         f->startText = hudLabel(win.width / 2.f, 22.f, .4f);
         updateHud();
+    }
+
+    void updateStats(std::chrono::steady_clock::time_point now) {
+        auto f = m_fields.self();
+        int tick = m_gameState.m_currentProgress;
+        // Real physics ticks per second, measured twice a second
+        float seconds = std::chrono::duration<float>(now - f->measured).count();
+        if (seconds >= .5f) {
+            f->tpsNow = static_cast<int>(std::round(std::max(tick - f->measuredTick, 0) / seconds));
+            f->measured = now;
+            f->measuredTick = tick;
+        }
+        std::string text;
+        if (flag("fps-label")) text += fmt::format("FPS: {}\n", g_fps);
+        if (flag("tps-label")) text += fmt::format("TPS: {}\n", f->tpsNow);
+        if (flag("cps")) text += fmt::format("CPS: {} | Clicks: {}\n", g_recentClicks.size(), g_totalClicks);
+        if (flag("noclip-stats") && flag("noclip")) {
+            int total = std::max(tick - f->startTick, 1);
+            float accuracy = 100.f * std::max(total - f->deadTicks, 0) / total;
+            text += fmt::format("Deaths: {}\nAccuracy: {:.2f}%\n", f->deaths, accuracy);
+        }
+        if (flag("custom-label")) text += Mod::get()->getSavedValue<std::string>("custom-text", "");
+
+        auto win = CCDirector::sharedDirector()->getWinSize();
+        int corner = static_cast<int>(Mod::get()->getSavedValue<int64_t>("label-corner", 1));
+        bool right = corner % 2 == 1;
+        bool top = corner < 2;
+        float x = (right ? win.width - 6.f : 6.f) + Mod::get()->getSavedValue<int64_t>("label-x", 0);
+        float y = (top ? win.height - 28.f : 6.f) + Mod::get()->getSavedValue<int64_t>("label-y", 0);
+        f->stats->setString(text.c_str());
+        f->stats->setAlignment(right ? kCCTextAlignmentRight : kCCTextAlignmentLeft);
+        f->stats->setAnchorPoint({ right ? 1.f : 0.f, top ? 1.f : 0.f });
+        f->stats->setPosition({ x, y });
     }
 
     // -1 is the normal start of the level
@@ -870,13 +944,12 @@ class $modify(HackPlayLayer, PlayLayer) {
 
     void updateHud() {
         auto f = m_fields.self();
-        if (!f->cps) return;
+        if (!f->stats) return;
         auto now = std::chrono::steady_clock::now();
         while (!g_recentClicks.empty() && now - g_recentClicks.front() > std::chrono::seconds(1)) {
             g_recentClicks.pop_front();
         }
-        f->cps->setVisible(flag("cps"));
-        f->cps->setString(fmt::format("CPS: {}  Clicks: {}", g_recentClicks.size(), g_totalClicks).c_str());
+        updateStats(now);
         f->click->setVisible(flag("clicks"));
         f->click->setString("CLICK");
         f->click->setColor(g_holding ? ccColor3B { 0, 255, 80 } : ccColor3B { 255, 255, 255 });
@@ -954,6 +1027,13 @@ class $modify(HackPlayLayer, PlayLayer) {
         resetting = true;
         PlayLayer::resetLevel();
         resetting = false;
+        {
+            auto f = m_fields.self();
+            f->deaths = 0;
+            f->deadTicks = 0;
+            f->lastDead = -10;
+            f->startTick = f->measuredTick = m_gameState.m_currentProgress;
+        }
         m_fields->used = cheating();
         nextInput = 0;
         int now = m_gameState.m_currentProgress;
@@ -984,7 +1064,17 @@ class $modify(HackPlayLayer, PlayLayer) {
 
     // Safe mode: attempts that used a hack don't save progress
     void destroyPlayer(PlayerObject* player, GameObject* object) {
-        if (flag("noclip") && object != m_anticheatSpike) return;
+        if (flag("noclip") && object != m_anticheatSpike) {
+            // Count ticks spent inside something that would have killed
+            auto f = m_fields.self();
+            int tick = m_gameState.m_currentProgress;
+            if (tick != f->lastDead) {
+                if (tick - f->lastDead > 1) ++f->deaths;
+                ++f->deadTicks;
+                f->lastDead = tick;
+            }
+            return;
+        }
         // A death means the playback has drifted, so stop the macro
         if (g_mode == Mode::Play && object != m_anticheatSpike) {
             g_mode = Mode::Off;
@@ -1033,6 +1123,16 @@ class $modify(HackPlayer, PlayerObject) {
 
 class $modify(HackScheduler, CCScheduler) {
     void update(float dt) {
+        // Frames per second, from the real clock
+        static int frames = 0;
+        static auto since = std::chrono::steady_clock::now();
+        ++frames;
+        float seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - since).count();
+        if (seconds >= .5f) {
+            g_fps = static_cast<int>(std::round(frames / seconds));
+            frames = 0;
+            since = std::chrono::steady_clock::now();
+        }
         float s = speed();
         // The patch is only active while a level is open
         if (auto patch = flag("physics-on") || physicsPatchMade ? physicsPatch() : nullptr) {

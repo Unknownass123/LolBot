@@ -6,7 +6,7 @@
   },
   "id": "unknownas.lolbot",
   "name": "LolBot",
-  "version": "v3.1.0",
+  "version": "v3.2.0",
   "developer": "Unknownas",
   "description": "Noclip, speedhack and replays with safe mode.",
   "settings": {
@@ -102,6 +102,26 @@
     "nomirror": {
       "type": "bool",
       "name": "No mirror",
+      "default": false
+    },
+    "fps-label": {
+      "type": "bool",
+      "name": "Show FPS",
+      "default": false
+    },
+    "tps-label": {
+      "type": "bool",
+      "name": "Show TPS",
+      "default": false
+    },
+    "noclip-stats": {
+      "type": "bool",
+      "name": "Noclip stats",
+      "default": false
+    },
+    "custom-label": {
+      "type": "bool",
+      "name": "Custom text",
       "default": false
     }
   },
