@@ -10,6 +10,7 @@
 #include <Geode/ui/Notification.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <sstream>
+#include "formats.hpp"
 #include <deque>
 #include <chrono>
 #include <Geode/modify/PlayerObject.hpp>
@@ -20,11 +21,6 @@
 #include <set>
 #include <map>
 #include <array>
-#include <algorithm>
-#include <cmath>
-#include <cctype>
-#include <limits>
-#include <vector>
 
 #ifdef GEODE_IS_ANDROID64
 #include <dlfcn.h>
@@ -127,9 +123,7 @@ static bool normalCBS = false; // the game's own click settings for this level
 static bool normalCOS = false;
 
 static bool cheating() {
-    return flag("nomirror") || flag("hitboxes") || flag("layout") ||
-        flag("noclip") || flag("stepper") || speed() != 1.f ||
-        tps() != 240 || g_mode != Mode::Off;
+    return flag("nomirror") || flag("hitboxes") || flag("layout") || flag("noclip") || flag("stepper") || speed() != 1.f || tps() != 240 || g_mode != Mode::Off;
 }
 
 
@@ -143,46 +137,10 @@ static void writeInputs(std::ostream& out) {
     }
 }
 
-static bool readInputs(std::istream& in) {
-    // Parse into a temporary vector so a bad import never destroys the
-    // currently loaded macro. Keep limits to reject malformed/oversized data.
-    constexpr size_t maxInputs = 1'000'000;
-    constexpr float maxCoordinate = 10'000'000.f;
-    constexpr double maxVelocity = 1'000'000.0;
-    std::vector<Input> parsed;
-    Input i{};
-    int down = 0;
-    int p1 = 0;
-    int previousTick = -1;
-
-    while (true) {
-        if (!(in >> i.tick)) {
-            if (in.eof()) break;
-            return false;
-        }
-        if (!(in >> i.button >> down >> p1 >> i.x >> i.y >> i.vy)) return false;
-
-        if (i.tick < 0 || i.tick < previousTick ||
-            i.button < 0 || i.button > 255 ||
-            (down != 0 && down != 1) || (p1 != 0 && p1 != 1) ||
-            !std::isfinite(i.x) || !std::isfinite(i.y) ||
-            !std::isfinite(i.vy) ||
-            std::abs(i.x) > maxCoordinate ||
-            std::abs(i.y) > maxCoordinate ||
-            std::abs(i.vy) > maxVelocity ||
-            parsed.size() >= maxInputs) {
-            return false;
-        }
-
-        i.down = down != 0;
-        i.p1 = p1 != 0;
-        previousTick = i.tick;
-        parsed.push_back(i);
-    }
-
-    if (parsed.empty()) return false;
-    macro = std::move(parsed);
-    return true;
+static void readInputs(std::istream& in) {
+    macro.clear();
+    Input i;
+    while (in >> i.tick >> i.button >> i.down >> i.p1 >> i.x >> i.y >> i.vy) macro.push_back(i);
 }
 
 static std::string levelKey(GJGameLevel* level) {
@@ -268,6 +226,17 @@ static bool combine(std::vector<Input> const& other) {
 }
 
 // ---------- menu ----------
+// Macros only stay in sync at the rate they were recorded at
+static void applyRate(int rate) {
+    if (rate == 240) {
+        Mod::get()->setSettingValue<bool>("physics-on", false);
+        return;
+    }
+    Mod::get()->setSettingValue<int64_t>("physics", rate);
+    Mod::get()->setSettingValue<bool>("physics-on", true);
+    if (!physicsPatch()) note(fmt::format("Needs {} TPS, but Physics Bypass can't start", rate), false);
+}
+
 class HackPopup : public Popup {
 protected:
     PauseLayer* m_pause = nullptr;
@@ -388,11 +357,7 @@ protected:
         if (!m_combining && g_unsaved && !macro.empty() && !confirm("use" + name, "Not saved! Tap again to discard")) return;
         auto backup = macro;
         std::ifstream in(macroFile(level(), name));
-        if (!in || !readInputs(in)) {
-            macro = std::move(backup);
-            m_combining = false;
-            return note("That saved macro is invalid or unreadable", false);
-        }
+        readInputs(in);
         g_mode = Mode::Off;
         if (m_combining) {
             auto other = macro;
@@ -403,6 +368,12 @@ protected:
         } else {
             macroLevel = levelKey(level());
             g_selected = name;
+            // Imported macros carry their rate in the name, e.g. "level 720tps"
+            if (name.ends_with("tps")) {
+                auto start = name.find_last_of(' ') + 1;
+                int rate = geode::utils::numFromString<int>(name.substr(start, name.size() - start - 3)).unwrapOr(0);
+                if (rate >= 60) applyRate(rate);
+            }
             g_unsaved = false;
             m_name->setString(name);
         }
@@ -506,13 +477,18 @@ protected:
                 if (result.isErr()) return note("Could not open the file picker", false);
                 if (!result.unwrap().has_value()) return; // cancelled
                 auto path = result.unwrap().value().string();
-                std::ifstream file(path);
+                std::ifstream file(path, std::ios::binary);
                 if (!file) return note("Could not read that file", false);
-                auto backup = macro;
-                if (!readInputs(file)) {
-                    macro = std::move(backup);
-                    return note("Clipboard does not contain a valid macro", false);
-                }
+                std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+                auto extension = std::filesystem::path(path).extension().string();
+                for (auto& c : extension) c = std::tolower(static_cast<unsigned char>(c));
+                auto read = formats::read(bytes, extension);
+                if (read.events.empty()) return note("LolBot can't read that format", false);
+                macro.clear();
+                for (auto const& e : read.events) macro.push_back({ e.tick, e.button, e.down, e.p1, e.x, e.y, e.vy });
+                // LolBot's own files don't record a rate, so leave the setting alone for those
+                int rate = read.type == "LolBot" ? 0 : static_cast<int>(std::round(read.fps));
+                if (rate) applyRate(rate);
                 g_mode = Mode::Off;
                 macroLevel = key;
                 g_unsaved = true;
@@ -523,6 +499,7 @@ protected:
                 // Save it straight into this level's macro list, without replacing one
                 auto base = safeName(std::filesystem::path(path).stem().string());
                 if (base.empty()) base = "imported";
+                if (rate && rate != 240) base += fmt::format(" {}tps", rate); // remembered for loading
                 auto name = base;
                 std::error_code error;
                 for (int n = 2; std::filesystem::exists(macroFile(self->level(), name), error); n++) {
@@ -727,9 +704,10 @@ class $modify(HackBase, GJBaseGameLayer) {
             auto i = macro[nextInput++];
             auto player = i.p1 ? m_player1 : m_player2;
             // Correct drift only if the player is visibly off the recorded spot
-            if (player && ccpDistance(player->getPosition(), { i.x, i.y }) > .5f) {
+            // Converted macros may lack a position (x = -1e9) or velocity (vy = 1e9)
+            if (player && i.x > -1e8f && ccpDistance(player->getPosition(), { i.x, i.y }) > .5f) {
                 player->setPosition({ i.x, i.y });
-                player->m_yVelocity = i.vy;
+                if (i.vy < 1e8) player->m_yVelocity = i.vy;
             }
             trackClick(i.down, i.button);
             injecting = true;
@@ -853,19 +831,7 @@ class $modify(HackPlayLayer, PlayLayer) {
         CCMenu* startMenu = nullptr;
         std::vector<StartPosObject*> starts;
         int start = -1;
-        // Original object/glow/color opacity values while Layout mode is on.
-        std::map<GameObject*, std::array<GLubyte, 3>> decorationOpacity;
     };
-
-    void restoreDecorationOpacity() {
-        for (auto const& [object, opacity] : m_fields->decorationOpacity) {
-            if (!object) continue;
-            object->setOpacity(opacity[0]);
-            if (object->m_glowSprite) object->m_glowSprite->setOpacity(opacity[1]);
-            if (object->m_colorSprite) object->m_colorSprite->setOpacity(opacity[2]);
-        }
-        m_fields->decorationOpacity.clear();
-    }
 
     // Practice fix: remember the exact player state at each checkpoint while recording
     void storeCheckpoint(CheckpointObject* checkpoint) {
@@ -1043,9 +1009,6 @@ class $modify(HackPlayLayer, PlayLayer) {
         m_fields->boxes->clear();
         bool boxes = flag("hitboxes");
         bool layout = flag("layout");
-        if (!layout && !m_fields->decorationOpacity.empty()) {
-            restoreDecorationOpacity();
-        }
         if ((!boxes && !layout) || !m_player1 || !m_objects) return;
 
         float center = m_player1->getPositionX();
@@ -1054,11 +1017,6 @@ class $modify(HackPlayLayer, PlayLayer) {
             auto type = object->m_objectType;
             if (type == GameObjectType::Decoration) {
                 if (!layout) continue;
-                m_fields->decorationOpacity.try_emplace(object, std::array<GLubyte, 3>{
-                    object->getOpacity(),
-                    object->m_glowSprite ? object->m_glowSprite->getOpacity() : static_cast<GLubyte>(255),
-                    object->m_colorSprite ? object->m_colorSprite->getOpacity() : static_cast<GLubyte>(255)
-                });
                 object->setOpacity(0);
                 if (object->m_glowSprite) object->m_glowSprite->setOpacity(0);
                 if (object->m_colorSprite) object->m_colorSprite->setOpacity(0);
@@ -1087,7 +1045,6 @@ class $modify(HackPlayLayer, PlayLayer) {
     }
 
     void resetLevel() {
-        restoreDecorationOpacity();
         g_recentClicks.clear();
         g_totalClicks = 0;
         g_holding = false;
@@ -1176,7 +1133,6 @@ class $modify(HackPlayLayer, PlayLayer) {
 
     void onQuit() {
         g_mode = Mode::Off;
-        restoreDecorationOpacity();
         PlayLayer::onQuit();
     }
 };
