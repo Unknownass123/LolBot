@@ -1,0 +1,133 @@
+{
+    "settings": {
+        "physics-on": {
+            "name": "Physics Bypass",
+            "type": "bool",
+            "default": false
+        },
+        "physics": {
+            "name": "TPS",
+            "type": "int",
+            "default": 240,
+            "min": 60,
+            "max": 100000
+        },
+        "speed-on": {
+            "name": "Speedhack",
+            "type": "bool",
+            "default": false
+        },
+        "speed": {
+            "name": "Speed Multiplier",
+            "type": "float",
+            "default": 1.0,
+            "min": 0.1,
+            "max": 3.0
+        },
+        "noclip": {
+            "name": "Noclip",
+            "type": "bool",
+            "default": false
+        },
+        "safe-mode": {
+            "name": "Safe Mode",
+            "type": "bool",
+            "default": false
+        },
+        "stepper": {
+            "name": "Frame Stepper",
+            "type": "bool",
+            "default": false
+        },
+        "extrapolate": {
+            "name": "Extrapolation",
+            "type": "bool",
+            "default": false
+        },
+        "cbs": {
+            "name": "Click Between Steps",
+            "type": "bool",
+            "default": false
+        },
+        "cos": {
+            "name": "Click On Steps",
+            "type": "bool",
+            "default": false
+        },
+        "layout": {
+            "name": "Show Layout",
+            "type": "bool",
+            "default": false
+        },
+        "nomirror": {
+            "name": "No Mirror",
+            "type": "bool",
+            "default": false
+        },
+        "hitboxes": {
+            "name": "Show Hitboxes",
+            "type": "bool",
+            "default": false
+        },
+        "respawn": {
+            "name": "Instant Respawn",
+            "type": "bool",
+            "default": false
+        },
+        "startpos": {
+            "name": "StartPos Switcher",
+            "type": "bool",
+            "default": false
+        },
+        "nodeath": {
+            "name": "No Death Effect",
+            "type": "bool",
+            "default": false
+        },
+        "fps-label": {
+            "name": "Show FPS",
+            "type": "bool",
+            "default": false
+        },
+        "tps-label": {
+            "name": "Show TPS",
+            "type": "bool",
+            "default": false
+        },
+        "noclip-stats": {
+            "name": "Noclip Stats",
+            "type": "bool",
+            "default": false
+        },
+        "custom-label": {
+            "name": "Custom Text Label",
+            "type": "bool",
+            "default": false
+        },
+        "key-menu": {
+            "name": "Open Menu",
+            "type": "keybind",
+            "default": "F1"
+        },
+        "key-jump": {
+            "name": "Player 1 Jump",
+            "type": "keybind",
+            "default": "Space"
+        },
+        "key-p2-jump": {
+            "name": "Player 2 Jump",
+            "type": "keybind",
+            "default": "Up"
+        },
+        "key-left": {
+            "name": "Move Left",
+            "type": "keybind",
+            "default": "A"
+        },
+        "key-right": {
+            "name": "Move Right",
+            "type": "keybind",
+            "default": "D"
+        }
+    }
+}
