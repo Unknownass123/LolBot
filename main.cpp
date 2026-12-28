@@ -15,6 +15,8 @@
 #include <deque>
 #include <chrono>
 #include <Geode/modify/PlayerObject.hpp>
+#include <Geode/utils/file.hpp>
+#include <Geode/utils/async.hpp>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -103,9 +105,21 @@ static bool g_continuing = false;    // play the macro, then record after it
 static std::vector<Input> g_base;    // the macro as it was before continuing
 static bool injecting = false;
 static bool resetting = false;
-static int g_fps = 0; // measured frames per second
-static bool stepRequested = false;
 
+// ---------- click counter ----------
+static std::deque<std::chrono::steady_clock::time_point> g_recentClicks;
+static int g_totalClicks = 0;
+static bool g_holding = false;
+static int g_fps = 0; // measured frames per second
+
+static void trackClick(bool down, int button) {
+    if (button != static_cast<int>(PlayerButton::Jump)) return;
+    g_holding = down;
+    if (!down) return;
+    ++g_totalClicks;
+    g_recentClicks.push_back(std::chrono::steady_clock::now());
+}
+static bool stepRequested = false;
 // The game as it was before each frame step, newest last
 struct StepState { Ref<CheckpointObject> checkpoint; PlayerState p1, p2; };
 static std::deque<StepState> g_history;
@@ -117,13 +131,14 @@ static bool cheating() {
     return flag("nomirror") || flag("hitboxes") || flag("layout") || flag("noclip") || flag("stepper") || speed() != 1.f || tps() != 240 || g_mode != Mode::Off;
 }
 
+
+
 // Slot 1 keeps the old file name, so earlier replays still load
 static void writeInputs(std::ostream& out) {
     out.precision(17);
     for (auto& i : macro) {
         out << i.tick << ' ' << i.button << ' ' << i.down << ' ' << i.p1 << ' '
-            << i.x << ' ' << i.y << ' ' << i.vy << '
-';
+            << i.x << ' ' << i.y << ' ' << i.vy << '\n';
     }
 }
 
@@ -244,6 +259,7 @@ protected:
     bool m_combining = false;
     bool m_dual = false;       // next macro picked becomes player 2
     int m_page = -1; // -1 means visible on every tab
+    bool m_discard = false;
 
     void track(CCNode* node) {
         if (m_page >= 0) m_pages[m_page].push_back(node);
@@ -351,7 +367,6 @@ protected:
             macro.push_back(i);
         }
         std::stable_sort(macro.begin(), macro.end(), [](Input const& a, Input const& b) { return a.tick < b.tick; });
-        macroLevel = levelKey(level());
         g_unsaved = true;
     }
 
@@ -394,8 +409,7 @@ protected:
     }
 
     void save() {
-        if (macro.empty()) return note("Nothing to save", false);
-        macroLevel = levelKey(level());
+        if (!hasMacro(level())) return note("Nothing to save", false);
         auto names = listMacros(level());
         auto name = safeName(m_name->getString());
         for (int n = 1; name.empty(); n++) {
@@ -462,7 +476,7 @@ protected:
     }
 
     void exportMacro() {
-        if (macro.empty()) return note("Pick or record a macro first", false);
+        if (!hasMacro(level())) return note("Pick or record a macro first", false);
         std::ostringstream out;
         writeInputs(out);
         auto data = out.str();
@@ -608,15 +622,16 @@ protected:
 
         m_page = 3;
         title("Labels", 342.f, 262.f);
-        toggle("Show FPS", "fps-label", 260.f, 230.f);
-        toggle("Show TPS", "tps-label", 260.f, 200.f);
-        toggle("Noclip stats", "noclip-stats", 260.f, 170.f);
-        toggle("Custom text", "custom-label", 260.f, 140.f);
+        toggle("Show FPS", "fps-label", 260.f, 232.f);
+        toggle("Show TPS", "tps-label", 260.f, 206.f);
+        toggle("Show CPS", "cps", 260.f, 180.f);
+        toggle("Noclip stats", "noclip-stats", 260.f, 154.f);
+        toggle("Custom text", "custom-label", 260.f, 128.f);
         auto custom = TextInput::create(180.f, "Your text");
         custom->setCommonFilter(CommonFilter::Any);
         custom->setString(Mod::get()->getSavedValue<std::string>("custom-text", ""));
         custom->setScale(.7f);
-        custom->setPosition({ 342.f, 110.f });
+        custom->setPosition({ 342.f, 100.f });
         custom->setCallback([](std::string const& text) {
             Mod::get()->setSavedValue<std::string>("custom-text", text);
         });
@@ -662,13 +677,13 @@ protected:
         m_pageText = label("", 342.f, 100.f, .35f);
         button("Next", 415.f, 100.f, .45f, [this] { ++m_listPage; refresh(); });
         button("Combine", 295.f, 68.f, .5f, [this] {
-            if (macro.empty()) return note("Pick the first macro, then Combine", false);
+            if (!hasMacro(level())) return note("Pick the first macro, then Combine", false);
             m_combining = true;
             m_dual = false;
             note("Now tap Use on the macro to add", true);
         });
         button("Dual", 395.f, 68.f, .5f, [this] {
-            if (macro.empty()) return note("Load player 1's macro first", false);
+            if (!hasMacro(level())) return note("Load player 1's macro first", false);
             m_dual = true;
             m_combining = false;
             note("Now tap Use on player 2's macro", true);
@@ -713,6 +728,7 @@ class $modify(HackBase, GJBaseGameLayer) {
                     pos.x, pos.y, player->m_yVelocity });
             }
         }
+        if (inLevel()) trackClick(down, button);
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
     }
 
@@ -729,6 +745,7 @@ class $modify(HackBase, GJBaseGameLayer) {
                 player->setPosition({ i.x, i.y });
                 if (i.vy < 1e8) player->m_yVelocity = i.vy;
             }
+            trackClick(i.down, i.button);
             injecting = true;
             GJBaseGameLayer::handleButton(i.down, i.button, i.p1);
             injecting = false;
@@ -748,6 +765,7 @@ class $modify(HackBase, GJBaseGameLayer) {
             note("Your turn: recording", true);
         }
     }
+
 
     // No mirror: block flipping, but always allow flipping back
     void toggleFlipped(bool flip, bool noEffects) {
@@ -965,16 +983,13 @@ class $modify(HackPlayLayer, PlayLayer) {
             f->measuredTick = tick;
         }
         std::string text;
-        if (flag("fps-label")) text += fmt::format("FPS: {}
-", g_fps);
-        if (flag("tps-label")) text += fmt::format("TPS: {}
-", f->tpsNow);
+        if (flag("fps-label")) text += fmt::format("FPS: {}\n", g_fps);
+        if (flag("tps-label")) text += fmt::format("TPS: {}\n", f->tpsNow);
+        if (flag("cps")) text += fmt::format("CPS: {} | Clicks: {}\n", g_recentClicks.size(), g_totalClicks);
         if (flag("noclip-stats") && flag("noclip")) {
             int total = std::max(tick - f->startTick, 1);
             float accuracy = 100.f * std::max(total - f->deadTicks, 0) / total;
-            text += fmt::format("Deaths: {}
-Accuracy: {:.2f}%
-", f->deaths, accuracy);
+            text += fmt::format("Deaths: {}\nAccuracy: {:.2f}%\n", f->deaths, accuracy);
         }
         if (flag("custom-label")) text += Mod::get()->getSavedValue<std::string>("custom-text", "");
 
@@ -1013,7 +1028,11 @@ Accuracy: {:.2f}%
     void updateHud() {
         auto f = m_fields.self();
         if (!f->stats) return;
-        updateStats(std::chrono::steady_clock::now());
+        auto now = std::chrono::steady_clock::now();
+        while (!g_recentClicks.empty() && now - g_recentClicks.front() > std::chrono::seconds(1)) {
+            g_recentClicks.pop_front();
+        }
+        updateStats(now);
         bool starts = flag("startpos") && !f->starts.empty();
         f->startMenu->setVisible(starts);
         f->startText->setVisible(starts);
@@ -1082,6 +1101,9 @@ Accuracy: {:.2f}%
     }
 
     void resetLevel() {
+        g_recentClicks.clear();
+        g_totalClicks = 0;
+        g_holding = false;
         if (!g_steppingBack) g_history.clear();
         resetting = true;
         PlayLayer::resetLevel();
@@ -1253,21 +1275,13 @@ static void openMenuByKey() {
         g_pause = nullptr;
         play->pauseGame(false);
     }
-    if (!g_pause) {
-        for (auto child : CCArrayExt<CCNode*>(scene->getChildren())) {
-            if (auto pause = typeinfo_cast<PauseLayer*>(child)) {
-                g_pause = pause;
-                break;
-            }
-        }
-    }
     if (!g_pause || !play->m_isPaused) return;
     if (auto popup = HackPopup::create(g_pause)) popup->show();
 }
 
-static void pressByKey(PlayerButton button, bool p1, bool down, bool repeat) {
+static void pressByKey(PlayerButton button, bool down, bool repeat) {
     auto play = PlayLayer::get();
-    if (play && !play->m_isPaused && !repeat) play->handleButton(down, static_cast<int>(button), p1);
+    if (play && !play->m_isPaused && !repeat) play->handleButton(down, static_cast<int>(button), true);
 }
 
 $on_mod(Loaded) {
@@ -1275,15 +1289,12 @@ $on_mod(Loaded) {
         if (down && !repeat) openMenuByKey();
     });
     listenForKeybindSettingPresses("key-jump", [](Keybind const&, bool down, bool repeat, double) {
-        pressByKey(PlayerButton::Jump, true, down, repeat);
-    });
-    listenForKeybindSettingPresses("key-p2-jump", [](Keybind const&, bool down, bool repeat, double) {
-        pressByKey(PlayerButton::Jump, false, down, repeat);
+        pressByKey(PlayerButton::Jump, down, repeat);
     });
     listenForKeybindSettingPresses("key-left", [](Keybind const&, bool down, bool repeat, double) {
-        pressByKey(PlayerButton::Left, true, down, repeat);
+        pressByKey(PlayerButton::Left, down, repeat);
     });
     listenForKeybindSettingPresses("key-right", [](Keybind const&, bool down, bool repeat, double) {
-        pressByKey(PlayerButton::Right, true, down, repeat);
+        pressByKey(PlayerButton::Right, down, repeat);
     });
 }
