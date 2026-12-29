@@ -6,7 +6,7 @@
   },
   "id": "unknownas.lolbot",
   "name": "LolBot",
-  "version": "v3.4.0",
+  "version": "v3.5.0",
   "developer": "Unknownas",
   "description": "Noclip, speedhack and replays with safe mode.",
   "settings": {
@@ -118,30 +118,6 @@
       "type": "bool",
       "name": "Custom text",
       "default": false
-    },
-    "key-menu": {
-      "type": "keybind",
-      "name": "Open menu key",
-      "default": "K",
-      "category": "universal"
-    },
-    "key-jump": {
-      "type": "keybind",
-      "name": "Extra jump key",
-      "default": "J",
-      "category": "universal"
-    },
-    "key-left": {
-      "type": "keybind",
-      "name": "Extra left key",
-      "default": [],
-      "category": "universal"
-    },
-    "key-right": {
-      "type": "keybind",
-      "name": "Extra right key",
-      "default": [],
-      "category": "universal"
     }
   },
   "resources": {

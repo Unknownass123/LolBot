@@ -11,6 +11,7 @@
 #include <Geode/ui/Notification.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <sstream>
+#include <Geode/utils/Keyboard.hpp>
 #include "formats.hpp"
 #include <deque>
 #include <chrono>
@@ -43,7 +44,7 @@ static Patch* physicsPatch() {
     static Patch* patch = []() -> Patch* {
         auto func = reinterpret_cast<uint8_t*>(dlsym(RTLD_DEFAULT, "_ZN15GJBaseGameLayer6updateEf"));
         if (!func) return nullptr;
-        static uint8_t const pattern[] = { 0x0B, 0x19, 0x2B, 0x1E, 0x0F, 0x10, 0x62, 0x1E, 0x00, 0x10, 0x2E, 0x1E };
+        static uint8_t const pattern[] = { 0xAB, 0x19, 0x60, 0x1E, 0x0A, 0x10, 0x62, 0x1E, 0x6A, 0x09, 0x6A, 0x1E };
         auto end = func + 0x500;
         auto found = std::search(func, end, std::begin(pattern), std::end(pattern));
         if (found == end) return nullptr;
@@ -58,7 +59,7 @@ static Patch* physicsPatch() {
             emit(base | (part << 21) | (static_cast<uint32_t>((address >> (16 * part)) & 0xffff) << 5) | 9u);
         }
         emit(0xB9400120u); // ldr w0, [x9]
-        emit(0x14000000u | ((0x2c - 20) / 4)); // b past the game's own calculation
+        emit(0x14000000u | ((0x28 - 20) / 4)); // b past the game's own calculation
 
         auto result = Mod::get()->patch(static_cast<void*>(found), bytes);
         if (!result) return nullptr;
@@ -244,12 +245,30 @@ static void applyRate(int rate) {
 
 static PauseLayer* g_pause = nullptr; // only used while the game is paused
 
+// ---------- key bindings ----------
+struct Bind { char const* name; char const* id; int fallback; };
+static Bind const g_binds[7] = {
+    { "Open menu", "bind-menu", static_cast<int>(enumKeyCodes::KEY_K) },
+    { "Jump P1", "bind-jump", static_cast<int>(enumKeyCodes::KEY_J) },
+    { "Jump P2", "bind-jump2", 0 },
+    { "Move left", "bind-left", 0 },
+    { "Move right", "bind-right", 0 },
+    { "Frame step", "bind-step", 0 },
+    { "Step back", "bind-back", 0 },
+};
+static int g_waiting = -1; // binding that takes the next key press
+
+static int boundKey(int i) {
+    return static_cast<int>(Mod::get()->getSavedValue<int64_t>(g_binds[i].id, g_binds[i].fallback));
+}
+
 class HackPopup : public Popup {
 protected:
     PauseLayer* m_pause = nullptr;
     CCLabelBMFont* m_info = nullptr;
     CCLabelBMFont* m_speedText = nullptr;
-    std::vector<CCNode*> m_pages[4];
+    std::vector<CCNode*> m_pages[5];
+    CCLabelBMFont* m_keys[7] = {};
     TextInput* m_name = nullptr;
     CCLabelBMFont* m_rows[3] = {};
     CCNode* m_use[3] = {};
@@ -442,7 +461,7 @@ protected:
 
     void showTab(int tab) {
         g_tab = tab;
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             for (auto node : m_pages[i]) node->setVisible(i == tab);
         }
         refresh(); // hides the buttons of empty rows
@@ -598,8 +617,8 @@ protected:
             if (auto popup = HackPopup::create(pause)) popup->show();
         });
 
-        button("<", 252.f, 262.f, .45f, [this] { showTab(g_tab == 0 ? 3 : g_tab == 3 ? 1 : 0); });
-        button(">", 433.f, 262.f, .45f, [this] { showTab(g_tab == 0 ? 1 : g_tab == 1 ? 3 : 0); });
+        button("<", 252.f, 262.f, .45f, [this] { showTab(g_tab == 0 ? 4 : g_tab == 4 ? 3 : g_tab == 3 ? 1 : 0); });
+        button(">", 433.f, 262.f, .45f, [this] { showTab(g_tab == 0 ? 1 : g_tab == 1 ? 3 : g_tab == 3 ? 4 : 0); });
 
         m_page = 0;
         title("Cheats", 342.f, 262.f);
@@ -617,8 +636,19 @@ protected:
         toggle("Instant respawn", "respawn", 260.f, 193.f);
         toggle("StartPos switcher", "startpos", 260.f, 161.f);
         toggle("No death effect", "nodeath", 260.f, 129.f);
-        button("Keybinds", 342.f, 80.f, .6f, [] { openSettingsPopup(Mod::get()); });
-        label("Change keys here (needs a keyboard)", 342.f, 52.f, .25f);
+        button("Keybinds", 342.f, 80.f, .6f, [this] { showTab(4); });
+
+        m_page = 4;
+        g_waiting = -1;
+        title("Keybinds", 342.f, 262.f);
+        for (int i = 0; i < 7; i++) {
+            float y = 230.f - 28.f * i;
+            label(g_binds[i].name, 247.f, y, .32f)->setAnchorPoint({ 0.f, .5f });
+            m_keys[i] = label("", 367.f, y, .32f);
+            button("Set", 425.f, y, .4f, [this, i] { g_waiting = i; showKeys(); });
+        }
+        label("Tap Set, press a key. Esc clears it", 342.f, 32.f, .24f);
+        showKeys();
 
         m_page = 3;
         title("Labels", 342.f, 262.f);
@@ -699,6 +729,17 @@ protected:
     }
 
 public:
+    void showKeys() {
+        for (int i = 0; i < 7; i++) {
+            int key = boundKey(i);
+            std::string text = "None";
+            if (i == g_waiting) text = "Press...";
+            else if (key) text = Keybind(static_cast<enumKeyCodes>(key), {}).toString();
+            m_keys[i]->setString(text.c_str());
+            m_keys[i]->limitLabelWidth(70.f, .32f, .1f);
+        }
+    }
+
     static HackPopup* create(PauseLayer* pause) {
         auto popup = new HackPopup();
         if (popup->init(pause)) {
@@ -896,6 +937,7 @@ class $modify(HackPlayLayer, PlayLayer) {
         PlayLayer::togglePracticeMode(practiceMode);
     }
 
+public:
     // Reload the last saved step through the game's own checkpoint loading
     void stepBack() {
         if (g_history.empty()) return note("Nothing to step back to", false);
@@ -1279,22 +1321,44 @@ static void openMenuByKey() {
     if (auto popup = HackPopup::create(g_pause)) popup->show();
 }
 
-static void pressByKey(PlayerButton button, bool down, bool repeat) {
+static void gameButton(PlayerButton button, bool down, bool player1) {
     auto play = PlayLayer::get();
-    if (play && !play->m_isPaused && !repeat) play->handleButton(down, static_cast<int>(button), true);
+    if (play && !play->m_isPaused) play->handleButton(down, static_cast<int>(button), player1);
+}
+
+// Returns true when the key was taken to set a binding
+static bool onKey(int key, bool down) {
+    auto scene = CCDirector::sharedDirector()->getRunningScene();
+    auto popup = scene ? scene->getChildByID("lolbot-menu"_spr) : nullptr;
+    if (g_waiting >= 0 && down) {
+        int slot = g_waiting;
+        g_waiting = -1;
+        if (popup) {
+            bool clear = key == static_cast<int>(enumKeyCodes::KEY_Escape);
+            Mod::get()->setSavedValue<int64_t>(g_binds[slot].id, clear ? 0 : key);
+            static_cast<HackPopup*>(popup)->showKeys();
+            return true;
+        }
+    }
+    if (!key || !PlayLayer::get()) return false;
+    auto is = [key](int i) { return boundKey(i) == key; };
+    if (is(0) && down) openMenuByKey();
+    if (is(1)) gameButton(PlayerButton::Jump, down, true);
+    if (is(2)) gameButton(PlayerButton::Jump, down, false);
+    if (is(3)) gameButton(PlayerButton::Left, down, true);
+    if (is(4)) gameButton(PlayerButton::Right, down, true);
+    auto play = static_cast<HackPlayLayer*>(PlayLayer::get());
+    if (down && flag("stepper") && !play->m_isPaused) {
+        if (is(5)) stepRequested = true;
+        if (is(6)) play->stepBack();
+    }
+    return false;
 }
 
 $on_mod(Loaded) {
-    listenForKeybindSettingPresses("key-menu", [](Keybind const&, bool down, bool repeat, double) {
-        if (down && !repeat) openMenuByKey();
-    });
-    listenForKeybindSettingPresses("key-jump", [](Keybind const&, bool down, bool repeat, double) {
-        pressByKey(PlayerButton::Jump, down, repeat);
-    });
-    listenForKeybindSettingPresses("key-left", [](Keybind const&, bool down, bool repeat, double) {
-        pressByKey(PlayerButton::Left, down, repeat);
-    });
-    listenForKeybindSettingPresses("key-right", [](Keybind const&, bool down, bool repeat, double) {
-        pressByKey(PlayerButton::Right, down, repeat);
-    });
+    KeyboardInputEvent().listen([](KeyboardInputData& data) {
+        if (data.action == KeyboardInputData::Action::Repeat) return ListenerResult::Propagate;
+        bool down = data.action == KeyboardInputData::Action::Press;
+        return onKey(static_cast<int>(data.key), down) ? ListenerResult::Stop : ListenerResult::Propagate;
+    }).leak();
 }
