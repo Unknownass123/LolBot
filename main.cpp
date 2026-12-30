@@ -262,12 +262,27 @@ static int boundKey(int i) {
     return static_cast<int>(Mod::get()->getSavedValue<int64_t>(g_binds[i].id, g_binds[i].fallback));
 }
 
+// On/off values kept by the mod itself, so they can default to on
+static bool option(std::string const& key) { return Mod::get()->getSavedValue<bool>(key, true); }
+
+// The level's name, numbered if a macro already has it
+static std::string freeName(GJGameLevel* level) {
+    auto base = safeName(std::string(level->m_levelName));
+    if (base.empty()) base = "macro";
+    auto names = listMacros(level);
+    auto name = base;
+    for (int n = 2; std::find(names.begin(), names.end(), name) != names.end(); n++) {
+        name = fmt::format("{} {}", base, n);
+    }
+    return name;
+}
+
 class HackPopup : public Popup {
 protected:
     PauseLayer* m_pause = nullptr;
     CCLabelBMFont* m_info = nullptr;
     CCLabelBMFont* m_speedText = nullptr;
-    std::vector<CCNode*> m_pages[5];
+    std::vector<CCNode*> m_pages[6];
     CCLabelBMFont* m_keys[7] = {};
     TextInput* m_name = nullptr;
     CCLabelBMFont* m_rows[3] = {};
@@ -318,6 +333,18 @@ protected:
         m_buttonMenu->addChild(item);
         track(item);
         return item;
+    }
+
+    void savedToggle(char const* name, char const* key, float x, float y) {
+        std::string saved = key;
+        auto item = CCMenuItemExt::createTogglerWithStandardSprites(.6f, [saved](CCMenuItemToggler* t) {
+            Mod::get()->setSavedValue<bool>(saved, !t->isToggled());
+        });
+        item->toggle(option(saved));
+        item->setPosition({ x, y });
+        m_buttonMenu->addChild(item);
+        track(item);
+        label(name, x + 17.f, y, .35f)->setAnchorPoint({ 0.f, .5f });
     }
 
     void toggle(char const* name, char const* key, float x, float y) {
@@ -431,10 +458,7 @@ protected:
         if (!hasMacro(level())) return note("Nothing to save", false);
         auto names = listMacros(level());
         auto name = safeName(m_name->getString());
-        for (int n = 1; name.empty(); n++) {
-            auto candidate = fmt::format("macro {}", n);
-            if (std::find(names.begin(), names.end(), candidate) == names.end()) name = candidate;
-        }
+        if (name.empty()) name = freeName(level());
         bool exists = std::find(names.begin(), names.end(), name) != names.end();
         if (exists && !confirm("save" + name, "Name taken. Tap Save again to replace")) return;
         std::ofstream out(macroFile(level(), name));
@@ -455,13 +479,13 @@ protected:
         std::filesystem::remove(macroFile(level(), g_selected), error);
         g_selected.clear();
         g_unsaved = hasMacro(level()); // it now exists only in memory
-        m_name->setString("");
+        m_name->setString(freeName(level()));
         refresh();
     }
 
     void showTab(int tab) {
         g_tab = tab;
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 6; i++) {
             for (auto node : m_pages[i]) node->setVisible(i == tab);
         }
         refresh(); // hides the buttons of empty rows
@@ -629,6 +653,15 @@ protected:
             { "Show layout", "layout" }, { "No mirror", "nomirror" },
         };
         for (int i = 0; i < 8; i++) toggle(cheats[i][0], cheats[i][1], 260.f, 228.f - 28.f * i);
+        button("Options", 405.f, 228.f, .4f, [this] { showTab(5); }); // next to Noclip
+
+        m_page = 5;
+        title("Noclip", 342.f, 262.f);
+        savedToggle("Player 1", "noclip-p1", 270.f, 210.f);
+        savedToggle("Player 2", "noclip-p2", 270.f, 175.f);
+        savedToggle("Noclip tint", "noclip-tint", 270.f, 140.f);
+        label("Noclip itself must be ticked too", 342.f, 100.f, .25f);
+        button("Back", 342.f, 60.f, .6f, [this] { showTab(0); });
 
         m_page = 1;
         title("Extras", 342.f, 262.f);
@@ -692,7 +725,7 @@ protected:
         title("Load Macro", 342.f, 262.f);
         m_name = TextInput::create(180.f, "Macro name");
         m_name->setCommonFilter(CommonFilter::Any);
-        m_name->setString(g_selected);
+        m_name->setString(g_selected.empty() ? freeName(level()) : g_selected);
         m_name->setScale(.7f);
         m_name->setPosition({ 342.f, 232.f });
         m_mainLayer->addChild(m_name, 2);
@@ -904,6 +937,7 @@ class $modify(HackPlayLayer, PlayLayer) {
         std::map<CheckpointObject*, std::array<PlayerState, 2>> saves;
         CCDrawNode* boxes = nullptr; // our own hitbox drawing
         CCLabelBMFont* stats = nullptr;
+        CCLayerColor* tint = nullptr;
         int deaths = 0, deadTicks = 0, lastDead = -10, startTick = 0;
         std::chrono::steady_clock::time_point measured;
         int measuredTick = 0, tpsNow = 0;
@@ -992,6 +1026,9 @@ public:
         auto f = m_fields.self();
         auto win = CCDirector::sharedDirector()->getWinSize();
         f->stats = hudLabel(0.f, 0.f, .35f);
+        f->tint = CCLayerColor::create({ 255, 0, 0, 70 }); // red while noclip saves you
+        f->tint->setVisible(false);
+        m_uiLayer->addChild(f->tint, -1);
 
         std::sort(f->starts.begin(), f->starts.end(), [](StartPosObject* a, StartPosObject* b) {
             return a->getPositionX() < b->getPositionX();
@@ -1075,6 +1112,8 @@ public:
             g_recentClicks.pop_front();
         }
         updateStats(now);
+        bool hit = m_gameState.m_currentProgress - f->lastDead < 6;
+        f->tint->setVisible(hit && flag("noclip") && option("noclip-tint"));
         bool starts = flag("startpos") && !f->starts.empty();
         f->startMenu->setVisible(starts);
         f->startText->setVisible(starts);
@@ -1098,6 +1137,13 @@ public:
 
     // The game only draws hitboxes in some modes, so draw them ourselves.
     // Layout mode makes decoration see-through after the game has styled it.
+    void recolor(CCNode* node, ccColor3B color) {
+        if (auto tinted = typeinfo_cast<CCRGBAProtocol*>(node)) tinted->setColor(color);
+        if (auto children = node->getChildren()) {
+            for (auto child : CCArrayExt<CCNode*>(children)) recolor(child, color);
+        }
+    }
+
     void drawAids() {
         if (!m_fields->boxes && m_objectLayer) {
             m_fields->boxes = CCDrawNode::create();
@@ -1107,7 +1153,13 @@ public:
         m_fields->boxes->clear();
         bool boxes = flag("hitboxes");
         bool layout = flag("layout");
+        if (m_middleground) m_middleground->setVisible(!layout);
         if ((!boxes && !layout) || !m_player1 || !m_objects) return;
+        if (layout) { // the game's default blue background and ground
+            if (m_background) m_background->setColor({ 40, 125, 255 });
+            if (m_groundLayer) recolor(m_groundLayer, { 0, 102, 255 });
+            if (m_groundLayer2) recolor(m_groundLayer2, { 0, 102, 255 });
+        }
 
         float center = m_player1->getPositionX();
         for (auto object : CCArrayExt<GameObject*>(m_objects)) {
@@ -1119,6 +1171,10 @@ public:
                 if (object->m_glowSprite) object->m_glowSprite->setOpacity(0);
                 if (object->m_colorSprite) object->m_colorSprite->setOpacity(0);
                 continue;
+            }
+            if (layout) {
+                object->setColor({ 255, 255, 255 });
+                if (object->m_colorSprite) object->m_colorSprite->setColor({ 255, 255, 255 });
             }
             if (!boxes) continue;
             ccColor4F color = { 0.f, 1.f, 0.f, 1.f }; // orbs, pads, portals
@@ -1187,7 +1243,8 @@ public:
 
     // Safe mode: attempts that used a hack don't save progress
     void destroyPlayer(PlayerObject* player, GameObject* object) {
-        if (flag("noclip") && object != m_anticheatSpike) {
+        bool protectedPlayer = option(player == m_player2 ? "noclip-p2" : "noclip-p1");
+        if (flag("noclip") && protectedPlayer && object != m_anticheatSpike) {
             // Count ticks spent inside something that would have killed
             auto f = m_fields.self();
             int tick = m_gameState.m_currentProgress;
