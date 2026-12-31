@@ -258,9 +258,32 @@ static Bind const g_binds[7] = {
 };
 static int g_waiting = -1; // binding that takes the next key press
 
-static int boundKey(int i) {
-    return static_cast<int>(Mod::get()->getSavedValue<int64_t>(g_binds[i].id, g_binds[i].fallback));
+// Each action holds up to 3 keys; any one of them triggers it
+static std::string keySlot(int i, int n) {
+    return n == 0 ? std::string(g_binds[i].id) : fmt::format("{}-{}", g_binds[i].id, n + 1);
 }
+
+static int boundKey(int i, int n) {
+    int fallback = n == 0 ? g_binds[i].fallback : 0;
+    return static_cast<int>(Mod::get()->getSavedValue<int64_t>(keySlot(i, n), fallback));
+}
+
+static bool isBound(int i, int key) {
+    return key && (boundKey(i, 0) == key || boundKey(i, 1) == key || boundKey(i, 2) == key);
+}
+
+static void addKey(int i, int key) {
+    if (isBound(i, key)) return;
+    int n = 0;
+    while (n < 2 && boundKey(i, n) != 0) ++n; // when full, the third key is replaced
+    Mod::get()->setSavedValue<int64_t>(keySlot(i, n), key);
+}
+
+static void clearKeys(int i) {
+    for (int n = 0; n < 3; n++) Mod::get()->setSavedValue<int64_t>(keySlot(i, n), 0);
+}
+
+static std::set<int> g_keysDown[7]; // keys currently held for each action
 
 // On/off values kept by the mod itself, so they can default to on
 static bool option(std::string const& key) { return Mod::get()->getSavedValue<bool>(key, true); }
@@ -676,11 +699,12 @@ protected:
         title("Keybinds", 342.f, 262.f);
         for (int i = 0; i < 7; i++) {
             float y = 230.f - 28.f * i;
-            label(g_binds[i].name, 247.f, y, .32f)->setAnchorPoint({ 0.f, .5f });
-            m_keys[i] = label("", 367.f, y, .32f);
-            button("Set", 425.f, y, .4f, [this, i] { g_waiting = i; showKeys(); });
+            label(g_binds[i].name, 247.f, y, .28f)->setAnchorPoint({ 0.f, .5f });
+            m_keys[i] = label("", 355.f, y, .3f);
+            button("Add", 405.f, y, .35f, [this, i] { g_waiting = i; showKeys(); });
+            button("X", 437.f, y, .35f, [this, i] { g_waiting = -1; clearKeys(i); showKeys(); });
         }
-        label("Tap Set, press a key. Esc clears it", 342.f, 32.f, .24f);
+        label("Add up to 3 keys each. X clears", 342.f, 32.f, .24f);
         showKeys();
 
         m_page = 3;
@@ -764,12 +788,17 @@ protected:
 public:
     void showKeys() {
         for (int i = 0; i < 7; i++) {
-            int key = boundKey(i);
-            std::string text = "None";
+            std::string text;
+            for (int n = 0; n < 3; n++) {
+                int key = boundKey(i, n);
+                if (!key) continue;
+                if (!text.empty()) text += " / ";
+                text += Keybind(static_cast<enumKeyCodes>(key), {}).toString();
+            }
+            if (text.empty()) text = "None";
             if (i == g_waiting) text = "Press...";
-            else if (key) text = Keybind(static_cast<enumKeyCodes>(key), {}).toString();
             m_keys[i]->setString(text.c_str());
-            m_keys[i]->limitLabelWidth(70.f, .32f, .1f);
+            m_keys[i]->limitLabelWidth(66.f, .3f, .1f);
         }
     }
 
@@ -1391,23 +1420,32 @@ static bool onKey(int key, bool down) {
         int slot = g_waiting;
         g_waiting = -1;
         if (popup) {
-            bool clear = key == static_cast<int>(enumKeyCodes::KEY_Escape);
-            Mod::get()->setSavedValue<int64_t>(g_binds[slot].id, clear ? 0 : key);
+            if (key != static_cast<int>(enumKeyCodes::KEY_Escape)) addKey(slot, key);
             static_cast<HackPopup*>(popup)->showKeys();
             return true;
         }
     }
-    if (!key || !PlayLayer::get()) return false;
-    auto is = [key](int i) { return boundKey(i) == key; };
-    if (is(0) && down) openMenuByKey();
-    if (is(1)) gameButton(PlayerButton::Jump, down, true);
-    if (is(2)) gameButton(PlayerButton::Jump, down, false);
-    if (is(3)) gameButton(PlayerButton::Left, down, true);
-    if (is(4)) gameButton(PlayerButton::Right, down, true);
+    if (!key) return false;
+    // A held control only releases once all of its keys are up
+    bool pressed[7] = {}, released[7] = {};
+    for (int i = 0; i < 7; i++) {
+        if (down && isBound(i, key)) {
+            pressed[i] = g_keysDown[i].empty();
+            g_keysDown[i].insert(key);
+        } else if (!down && g_keysDown[i].erase(key)) {
+            released[i] = g_keysDown[i].empty();
+        }
+    }
+    if (!PlayLayer::get()) return false;
+    if (pressed[0]) openMenuByKey();
+    PlayerButton const buttons[4] = { PlayerButton::Jump, PlayerButton::Jump, PlayerButton::Left, PlayerButton::Right };
+    for (int i = 1; i <= 4; i++) {
+        if (pressed[i] || released[i]) gameButton(buttons[i - 1], pressed[i], i != 2);
+    }
     auto play = static_cast<HackPlayLayer*>(PlayLayer::get());
     if (down && flag("stepper") && !play->m_isPaused) {
-        if (is(5)) stepRequested = true;
-        if (is(6)) play->stepBack();
+        if (isBound(5, key)) stepRequested = true;
+        if (isBound(6, key)) play->stepBack();
     }
     return false;
 }
